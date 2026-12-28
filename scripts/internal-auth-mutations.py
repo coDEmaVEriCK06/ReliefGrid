@@ -29,7 +29,7 @@ add(5,'app prefix before node prefix','internal/coordinator/coordinator.go','''c
         case strings.HasPrefix(r.URL.Path, "/internal/nodes/"):
             nodeHandler.ServeHTTP(w,r)''','./internal/coordinator','TestCoordinatorSeparates')
 # Keep import in use so removal is a behavioral failure, not a compiler error.
-add(6,'bypass storage receiver','internal/storagenode/server.go','handler = internalauth.Receiver(*s.internalAuth, mux)','_ = internalauth.Receiver(*s.internalAuth, mux)','./internal/storagenode','TestDataAuth')
+add(6,'bypass storage receiver','internal/storagenode/server.go','handler = internalauth.ReceiverFor("node", *s.internalAuth, mux)','_ = internalauth.ReceiverFor("node", *s.internalAuth, mux)','./internal/storagenode','TestDataAuth')
 add(7,'erase earlier forwarding uncertainty',route,'''if unknown {
 					return nil, true, "authentication refused after an unresolved attempt; retry the same operationId"
 				}''','','./internal/coordinator','TestAuthRefusalAfterUnknown')

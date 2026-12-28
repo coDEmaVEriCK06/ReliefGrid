@@ -10,22 +10,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/routing"
 )
 
 // The coordinator's metrics (docs/operations/storage-metrics.md, #113).
 // Labels are the ring's shards, registered pod names and fixed outcome and
 // state sets. Metrics observe routing; nothing reads them back.
 
-// Forward outcomes: how one routed call ended.
-const (
-	outcomeAnswered  = "answered"  // a node answered: a result, a rejection or a validation error
-	outcomeAllDown   = "all_down"  // every member DOWN by heartbeat age: failed fast
-	outcomeExhausted = "exhausted" // the budget ran out
-	outcomeMisrouted = "misrouted" // every member answered as another server
-)
-
 var (
-	forwardOutcomes = []string{outcomeAnswered, outcomeAllDown, outcomeExhausted, outcomeMisrouted}
+	forwardOutcomes = []string{routing.OutcomeAnswered, routing.OutcomeAllDown, routing.OutcomeExhausted, routing.OutcomeMisrouted}
 	nodeStates      = []internalapi.NodeState{internalapi.UP, internalapi.SUSPECT, internalapi.DOWN}
 	descNodeState   = prometheus.NewDesc("coordinator_node_state",
 		"1 for each registered member's current heartbeat state, 0 for the other two.", []string{"shard", "node", "state"}, nil)
@@ -61,13 +54,15 @@ func newCoordMetrics(c *Coordinator) *coordMetrics {
 	return m
 }
 
-func (m *coordMetrics) observeForward(shard int, outcome string, attempts int) {
+// ForwardEnded and HintFollowed make coordMetrics the routing library's
+// observer.
+func (m *coordMetrics) ForwardEnded(shard int, outcome string, attempts int) {
 	s := strconv.Itoa(shard)
 	m.forward.WithLabelValues(s, outcome).Inc()
 	m.attempts.WithLabelValues(s).Observe(float64(attempts))
 }
 
-func (m *coordMetrics) observeHint(shard int) { m.hints.WithLabelValues(strconv.Itoa(shard)).Inc() }
+func (m *coordMetrics) HintFollowed(shard int) { m.hints.WithLabelValues(strconv.Itoa(shard)).Inc() }
 
 // stateCollector reports every registered member's heartbeat state at
 // scrape time; a member that leaves the registry loses its series.

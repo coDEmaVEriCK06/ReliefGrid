@@ -75,7 +75,7 @@ type Config struct {
 	AttemptTimeout time.Duration
 	// OperatorToken guards /admin; empty disables it (403).
 	OperatorToken string
-	// Client forwards to storage nodes (default: a fresh http.Client).
+	// Client forwards to storage nodes (default: routing.NewPooledClient).
 	Client *http.Client
 	// Now is the clock for heartbeat ages (default time.Now).
 	Now func() time.Time
@@ -134,7 +134,7 @@ func New(cfg Config) (*Coordinator, error) {
 		return nil, err
 	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{}
+		cfg.Client = routing.NewPooledClient()
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

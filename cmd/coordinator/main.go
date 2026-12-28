@@ -35,6 +35,7 @@ import (
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalauth"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/obs"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/ring"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/routing"
 )
 
 func main() {
@@ -145,6 +146,11 @@ func run(ctx context.Context, cfg config, ready chan<- string) error {
 			return err
 		}
 		cc.AppAuth, cc.NodeAuth = &appAuth, &nodeAuth
+		// Before auth wraps it: auth.NewClient falls back to http.DefaultClient,
+		// and coordinator.New sees a client that is already set.
+		if cc.Client == nil {
+			cc.Client = routing.NewPooledClient()
+		}
 		// Wrap the raw node client directly, never an app-authenticated client.
 		cc.Client, err = auth.NewClient(cc.Client, nodeSender)
 		if err != nil {

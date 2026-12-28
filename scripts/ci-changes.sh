@@ -16,8 +16,8 @@
 #
 # Schedules (A2.3) is what the schedules job runs (scripts/ci-schedules.sh): the
 # schedules-tagged tests in tests/workflow/, the module packages they build (internal/api/,
-# coordclient/, fsm/, geo/, internalapi/, mq/, obs/, outbox/, ring/, store/, testseam/ and
-# workflow/; scripts/ci_schedules_test.go checks this list against go list -deps), contracts/
+# coordclient/, fsm/, geo/, internalapi/, mq/, obs/, outbox/, ring/, routing/, store/, testseam/
+# and workflow/; scripts/ci_schedules_test.go checks this list against go list -deps), contracts/
 # (internal/api/gen and internalapi come from it), the broker pin in
 # deploy/helm/reliefgrid/values.yaml, and how they are built and run: go.mod, go.sum, the root
 # Makefile, tools.mk, .github/, this script and scripts/ci-schedules.sh.
@@ -50,7 +50,7 @@ while IFS= read -r f; do
 	esac
 	case "$f" in
 	tests/workflow/* | internal/auth/* | internal/api/* | internal/coordclient/* | internal/fsm/* | internal/geo/* | internal/internalapi/* | \
-		internal/mq/* | internal/obs/* | internal/outbox/* | internal/ring/* | internal/store/* | internal/testseam/* | \
+		internal/mq/* | internal/obs/* | internal/outbox/* | internal/ring/* | internal/routing/* | internal/store/* | internal/testseam/* | \
 		internal/workflow/* | contracts/* | deploy/helm/reliefgrid/values.yaml | \
 		go.mod | go.sum | Makefile | tools.mk | .github/* | scripts/ci-changes.sh | scripts/ci-schedules.sh)
 		schedules=true

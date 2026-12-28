@@ -98,6 +98,7 @@ func TestCIChangesSchedules(t *testing.T) {
 		{[]string{"tests/workflow/schedules.md"}, "schedules=true"}, // TestFixturesMatchSchedulesMarkdown reads it
 		{[]string{"internal/workflow/matcher.go"}, "schedules=true"},
 		{[]string{"internal/fsm/memstore/memstore.go"}, "schedules=true"},
+		{[]string{"internal/routing/pool.go"}, "schedules=true"}, // coordclient imports it
 		{[]string{"internal/api/gen/api.go"}, "schedules=true"},
 		{[]string{"contracts/openapi.yaml"}, "schedules=true"},             // internal/api/gen and internalapi come from it
 		{[]string{"deploy/helm/reliefgrid/values.yaml"}, "schedules=true"}, // the broker image pin

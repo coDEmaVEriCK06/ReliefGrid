@@ -77,6 +77,9 @@ type ReadInfo struct {
 	ServedBy      string // pod name
 	AppliedIndex  uint64 // FSM position the read observed
 	StalePossible bool
+	// RingVersion is the installed ring a ReadAt was checked against; 0 if
+	// none is installed, and for Read.
+	RingVersion uint64
 }
 
 // Status is a node's management view.
@@ -99,6 +102,8 @@ type Status struct {
 	// RestoredIndex is the applied index of the last snapshot the FSM
 	// restored since Open (at start, or by InstallSnapshot); 0 if none.
 	RestoredIndex uint64
+	// Ring is the installed ring in force at AppliedIndex; nil if none.
+	Ring *fsm.RingState
 
 	// LeaderCommitIndex is the leader's commit index as this replica last
 	// learned it; 0 until an append of the current term has carried one.
@@ -157,6 +162,9 @@ type Node struct {
 	// beforeOpenTerm, tests only, runs in a fenced read after it has taken
 	// the term and seen Leader, before the own-term gate.
 	beforeOpenTerm atomic.Pointer[func(term uint64)]
+	// afterFence, tests only, runs in ReadAt between the fence and the read
+	// transaction.
+	afterFence atomic.Pointer[func()]
 
 	mu        sync.Mutex
 	mapped    indexMapping // last committed Raft index mapped to a command index
@@ -315,15 +323,29 @@ func (n *Node) Bootstrap(ctx context.Context, servers []raft.Server) error {
 	return nil
 }
 
-// Apply proposes one command (a store.CreateEntity, store.TryClaim, ...)
-// and returns its committed result. ErrNotLeader means it was never
-// appended. Any other failure, including ctx ending, wraps
-// store.ErrUnknownOutcome: the command may still commit.
+// Apply is ApplyAt for a caller that sends no ring version; an installed
+// ring refuses its data commands.
+func (n *Node) Apply(ctx context.Context, cmd any) (store.Result, error) {
+	res, _, err := n.ApplyAt(ctx, 0, cmd)
+	return res, err
+}
+
+// ApplyAt proposes one command (a store.CreateEntity, store.TryClaim, ...)
+// for a caller that routed it by ringVersion, and returns its committed
+// result and the version of the installed ring it was checked against (0 if
+// none is installed). ErrNotLeader means it was never appended. A
+// *fsm.RingRefusedError means the installed ring refused it: nothing was
+// written, not even under its operationId. Any other failure, including ctx
+// ending, wraps store.ErrUnknownOutcome: the command may still commit.
+//
+// The entry carries ringVersion, always the caller's and never this node's,
+// only if this leader's FSM has a ring installed; otherwise its bytes are
+// what they were before rings could be installed.
 //
 // The proposal is the raft.apply span (S4.4), timed here from proposal to
 // the FSM's response and never inside FSM apply (invariant 2): followers
 // apply the entry with no span.
-func (n *Node) Apply(ctx context.Context, cmd any) (res store.Result, err error) {
+func (n *Node) ApplyAt(ctx context.Context, ringVersion uint64, cmd any) (res store.Result, checkedAt uint64, err error) {
 	op, _ := fsm.OpOf(cmd) // Encode reports an unknown command
 	ctx, span := obs.Tracer(n.cfg.TracerProvider).Start(ctx, "raft.apply", trace.WithAttributes(
 		attribute.Int("reliefgrid.shard", n.cfg.Shard), attribute.String("raft.op", string(op))))
@@ -331,7 +353,7 @@ func (n *Node) Apply(ctx context.Context, cmd any) (res store.Result, err error)
 	outcome := "UNKNOWN"
 	defer func() {
 		span.SetAttributes(attribute.String("raft.outcome", outcome))
-		if err != nil && outcome != "NOT_LEADER" {
+		if err != nil && outcome != "NOT_LEADER" && outcome != "RING_REFUSED" {
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
@@ -345,28 +367,71 @@ func (n *Node) Apply(ctx context.Context, cmd any) (res store.Result, err error)
 		}
 	}
 
-	entry, err := fsm.Encode(cmd)
+	stamp := uint64(0)
+	if n.Ring() != nil {
+		stamp = ringVersion
+	}
+	res, checkedAt, outcome, err = n.propose(ctx, span, cmd, stamp)
+	// A leader that had not applied a committed InstallRing when it proposed
+	// left the caller's version out, and the ring refused the entry for that
+	// alone. It has applied it now, so propose once more with the version.
+	// The refusal changed nothing, so this cannot apply the command twice.
+	var refused *fsm.RingRefusedError
+	if stamp == 0 && ringVersion != 0 && errors.As(err, &refused) {
+		res, checkedAt, outcome, err = n.propose(ctx, span, cmd, ringVersion)
+	}
+	return res, checkedAt, err
+}
+
+// propose appends one entry carrying stamp (0: no version) and waits for the
+// FSM's response. outcome is its raft.outcome on the span.
+func (n *Node) propose(ctx context.Context, span trace.Span, cmd any, stamp uint64) (res store.Result, ringVersion uint64, outcome string, err error) {
+	entry, err := fsm.EncodeAt(cmd, stamp)
 	if err != nil {
-		outcome = "INVALID_COMMAND"
-		return store.Result{}, err
+		return store.Result{}, 0, "INVALID_COMMAND", err
 	}
 	f := n.raft.Apply(entry, enqueueTimeout(ctx))
 	err = wait(ctx, f)
 	if errors.Is(err, raft.ErrNotLeader) {
-		outcome = "NOT_LEADER"
-		return store.Result{}, n.notLeader()
+		return store.Result{}, 0, "NOT_LEADER", n.notLeader()
 	}
 	if err != nil {
-		return store.Result{}, fmt.Errorf("%w: %w", store.ErrUnknownOutcome, err)
+		return store.Result{}, 0, "UNKNOWN", fmt.Errorf("%w: %w", store.ErrUnknownOutcome, err)
 	}
 	span.SetAttributes(attribute.Int64("raft.index", int64(f.Index()))) //nolint:gosec // a Raft index fits in int64
-	res, ok := f.Response().(store.Result)
-	if !ok {
-		err = fmt.Errorf("%w: FSM returned %T", store.ErrUnknownOutcome, f.Response())
-		return store.Result{}, err
+	switch r := f.Response().(type) {
+	case store.Result:
+		return r, 0, string(r.Outcome), nil
+	case ringResult:
+		return r.Result, r.ringVersion, string(r.Outcome), nil
+	case *fsm.RingRefusedError:
+		return store.Result{}, 0, "RING_REFUSED", r
+	default:
+		return store.Result{}, 0, "UNKNOWN", fmt.Errorf("%w: FSM returned %T", store.ErrUnknownOutcome, r)
 	}
-	outcome = string(res.Outcome)
-	return res, nil
+}
+
+// InstallRing proposes cmd as this shard's installed ring; Shard is filled
+// in from the node's own configuration. A refusal is a committed outcome
+// other than OK, with a reason. From the moment it commits, every data
+// command and ReadAt is checked against the ring.
+//
+// Every replica of the shard must already run a binary that understands
+// InstallRing and the ringVersion field. An older one applies both as
+// malformed entries, so it would skip the ring and every later write and
+// diverge from the others. Nothing outside tests calls this yet: there is no
+// route or command for it.
+func (n *Node) InstallRing(ctx context.Context, cmd fsm.InstallRing) (store.Result, error) {
+	cmd.Shard = n.cfg.Shard
+	return n.Apply(ctx, cmd)
+}
+
+// Ring is the installed ring as of the last command this replica applied;
+// nil if none. A lagging replica may not know the latest one yet; ApplyAt
+// and ReadAt decide.
+func (n *Node) Ring() *fsm.InstalledRing {
+	_, r := n.sm.position()
+	return r
 }
 
 // outboxOf is the outbox rows cmd carries, for the raft.apply span.
@@ -396,13 +461,50 @@ func outboxOf(cmd any) []store.OutboxEvent {
 	return nil
 }
 
-// Read runs fn against the FSM. A strong or linearizable read needs this
+// Read runs fn against the FSM with no ring check, for this replica's own
+// use (metrics, heartbeats, the audit). Callers' data reads use ReadAt.
+//
+// A strong or linearizable read needs this
 // node to be the leader (ErrNotLeader otherwise) and a fence: a committed
 // barrier for strong, the read fence (fence.go) for linearizable unless
 // Config.ReadFence is ReadFenceBarrier. A fence that cannot complete is
 // ErrUnavailable; neither is ever served stale. Restore cannot swap the
 // database while fn runs.
 func (n *Node) Read(ctx context.Context, mode ReadMode, fn func(context.Context, Reader) error) (ReadInfo, error) {
+	info, err := n.fenced(ctx, mode)
+	if err != nil {
+		return ReadInfo{}, err
+	}
+	err = n.sm.read(func(f *fsm.FSM) error {
+		info.AppliedIndex = f.AppliedIndex()
+		return fn(ctx, f)
+	})
+	return info, err
+}
+
+// ReadAt is Read for a caller that routed by check.RingVersion. After the
+// fence, fn runs in one SQLite read transaction that first checks the
+// installed ring (fsm.FSM.ReadTx): *fsm.RingRefusedError if it refuses the
+// caller, even when that ring was installed after the fence. With no ring
+// installed nothing is checked.
+func (n *Node) ReadAt(ctx context.Context, mode ReadMode, check fsm.ReadCheck, fn func(context.Context, DataReader) error) (ReadInfo, error) {
+	info, err := n.fenced(ctx, mode)
+	if err != nil {
+		return ReadInfo{}, err
+	}
+	if h := n.afterFence.Load(); h != nil {
+		(*h)()
+	}
+	err = n.sm.read(func(f *fsm.FSM) (err error) {
+		info.AppliedIndex = f.AppliedIndex()
+		info.RingVersion, err = f.ReadTx(ctx, check, func(ctx context.Context, v fsm.View) error { return fn(ctx, v) })
+		return err
+	})
+	return info, err
+}
+
+// fenced returns once a read in mode may start, and how it is served.
+func (n *Node) fenced(ctx context.Context, mode ReadMode) (ReadInfo, error) {
 	info := ReadInfo{Consistency: "stale", ServedBy: n.cfg.PodName, StalePossible: true}
 	switch {
 	case mode == ReadStale:
@@ -419,11 +521,7 @@ func (n *Node) Read(ctx context.Context, mode ReadMode, fn func(context.Context,
 	default:
 		return ReadInfo{}, fmt.Errorf("raftstore: unknown read mode %d", mode)
 	}
-	err := n.sm.read(func(f *fsm.FSM) error {
-		info.AppliedIndex = f.AppliedIndex()
-		return fn(ctx, f)
-	})
-	return info, err
+	return info, nil
 }
 
 // barrier commits a barrier in this term; its future is answered on the FSM
@@ -495,7 +593,7 @@ func (n *Node) Status() Status {
 	// AppliedIndex <= RaftAppliedIndex <= CommitIndex. Reading commit first
 	// could pair a stale commit with a newer Raft applied index and report
 	// CaughtUp with the FSM a committed entry behind (#106).
-	applied := n.sm.appliedIndex()
+	applied, installed := n.sm.position()
 	raftApplied := n.raft.AppliedIndex()
 	if fn := n.statusGap.Load(); fn != nil && *fn != nil {
 		(*fn)()
@@ -527,6 +625,9 @@ func (n *Node) Status() Status {
 		AppliedIndex:     applied,
 		RestoredIndex:    n.sm.restoredIndex(),
 		HasState:         has,
+	}
+	if installed != nil {
+		s.Ring = &installed.RingState
 	}
 	if f := n.raft.GetConfiguration(); f.Error() == nil {
 		s.Configuration, _ = n.configuration(f.Configuration(), s.CommitIndex)

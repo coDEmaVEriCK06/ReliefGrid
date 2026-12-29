@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/raft"
 
+	"github.com/ParthMalhotra07/ReliefGrid/internal/fsm"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/store"
 )
 
@@ -939,18 +940,39 @@ func TestStaleReadUnaffectedByReadFence(t *testing.T) {
 
 // BenchmarkStrongRead compares a strong read (a barrier through the log)
 // with a fenced linearizable read on a 3-node loopback cluster, one reader
-// and GOMAXPROCS readers. entries/op is log entries appended per read.
+// and GOMAXPROCS readers. entries/op is log entries appended per read. The
+// dormant and ring cases are the same reads through ReadAt, before and after
+// a ring is installed.
 //
 //	go test ./internal/raftstore -run '^$' -bench StrongRead -benchtime 2000x -count 5
 func BenchmarkStrongRead(b *testing.B) {
 	c, _ := newPartitionableCluster(b, testProfile, ReadFenceIndex)
 	_, l := c.waitLeader()
 	mustApply(b, l, cas("op-1", "kv:a", 0, 1))
+	owned := kvOwned(b, "bench", buildRing(b, 1, 3))
+	mustApply(b, l, cas("op-2", owned, 0, 1))
+	readAt := func(mode ReadMode) error {
+		_, err := l.ReadAt(context.Background(), mode, fsm.ReadCheck{RingVersion: 1, Key: owned}, func(ctx context.Context, r DataReader) error {
+			_, err := r.ReadRecord(ctx, owned)
+			return err
+		})
+		return err
+	}
 	for _, m := range []struct {
 		name string
 		mode ReadMode
-	}{{"barrier", ReadStrong}, {"fence", ReadLinearizable}} {
+		at   bool // through ReadAt
+		ring bool // with a ring installed, from here on
+	}{{"barrier", ReadStrong, false, false}, {"fence", ReadLinearizable, false, false},
+		{"barrier-dormant", ReadStrong, true, false}, {"fence-dormant", ReadLinearizable, true, false},
+		{"barrier-ring", ReadStrong, true, true}, {"fence-ring", ReadLinearizable, true, true}} {
+		if m.ring && l.Ring() == nil {
+			mustInstall(b, l, installCmd(b, 1, 1, 3))
+		}
 		read := func() error {
+			if m.at {
+				return readAt(m.mode)
+			}
 			_, _, err := readKV(context.Background(), l, m.mode, "kv:a")
 			return err
 		}

@@ -13,7 +13,9 @@
 // unknown outcome with the same bytes. A shard whose members are all DOWN
 // fails at once rather than after the budget. If any attempt may have been
 // proposed and none returned a committed outcome, the answer is 503
-// OUTCOME_UNKNOWN, never NO_LEADER (CONTRIBUTING.md, Invariants, 5).
+// OUTCOME_UNKNOWN, never NO_LEADER (CONTRIBUTING.md, Invariants, 5). The
+// forwarding and scanning themselves are internal/routing; this package
+// supplies its node table and metrics.
 package coordinator
 
 import (
@@ -31,6 +33,7 @@ import (
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalauth"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/obs"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/ring"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/routing"
 )
 
 // Defaults from plan §14 and §15; every one is a starting target to measure.
@@ -72,7 +75,7 @@ type Config struct {
 	AttemptTimeout time.Duration
 	// OperatorToken guards /admin; empty disables it (403).
 	OperatorToken string
-	// Client forwards to storage nodes (default: a fresh http.Client).
+	// Client forwards to storage nodes (default: routing.NewPooledClient).
 	Client *http.Client
 	// Now is the clock for heartbeat ages (default time.Now).
 	Now func() time.Time
@@ -89,6 +92,8 @@ type Config struct {
 type Coordinator struct {
 	cfg  Config
 	ring *ring.Ring
+
+	router *routing.Router // forwards and scans, over this table and metrics
 
 	mu      sync.Mutex
 	nodes   map[string]*member // by pod name
@@ -129,13 +134,19 @@ func New(cfg Config) (*Coordinator, error) {
 		return nil, err
 	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{}
+		cfg.Client = routing.NewPooledClient()
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	c := &Coordinator{cfg: cfg, ring: cfg.Ring, nodes: map[string]*member{}, leaders: make([]leader, cfg.Ring.Shards()), configs: make([]shardConfig, cfg.Ring.Shards())}
 	c.metrics = newCoordMetrics(c)
+	var err error
+	c.router, err = routing.New(routing.Config{Ring: c.ring, Table: (*table)(c), Observer: c.metrics, Client: cfg.Client,
+		Budget: cfg.Budget, AttemptTimeout: cfg.AttemptTimeout, TracerProvider: cfg.TracerProvider})
+	if err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/routing"
 )
 
 // Identity patterns from contracts/internal.yaml.
@@ -113,7 +114,7 @@ func (c *Coordinator) checkIdentity(pod, group string, shard int, incarnation st
 // add a voter or move a key (M7).
 func (c *Coordinator) register(w http.ResponseWriter, r *http.Request) {
 	var reg internalapi.NodeRegistration
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxBody))
+	dec := json.NewDecoder(io.LimitReader(r.Body, routing.MaxBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&reg); err != nil {
 		writeError(w, http.StatusBadRequest, internalapi.INVALID, "registration: "+err.Error())
@@ -164,7 +165,7 @@ func (c *Coordinator) register(w http.ResponseWriter, r *http.Request) {
 // must register again.
 func (c *Coordinator) heartbeat(w http.ResponseWriter, r *http.Request) {
 	var hb internalapi.Heartbeat
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxBody))
+	dec := json.NewDecoder(io.LimitReader(r.Body, routing.MaxBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&hb); err != nil {
 		writeError(w, http.StatusBadRequest, internalapi.INVALID, "heartbeat: "+err.Error())

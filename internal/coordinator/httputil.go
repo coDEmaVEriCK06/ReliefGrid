@@ -7,14 +7,12 @@ import (
 	"strconv"
 
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/routing"
 )
 
 // retryAfter is the Retry-After (seconds) on every 503 the coordinator
 // writes itself.
 const retryAfter = "1"
-
-// maxBody bounds a request or storage-node answer the coordinator buffers.
-const maxBody = 4 << 20
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -41,19 +39,16 @@ func writeUnavailable(w http.ResponseWriter, unknown bool, msg string) {
 	writeJSON(w, http.StatusServiceUnavailable, internalapi.Error{Code: code, Message: msg, Retryable: true, OutcomeUnknown: unknown})
 }
 
+// writeRefusal writes an error the routing library decided on. Its 503s are
+// the coordinator's own, so they carry Retry-After like the others.
+func writeRefusal(w http.ResponseWriter, r *routing.Refusal) {
+	if r.Status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", retryAfter)
+	}
+	writeJSON(w, r.Status, r.Error)
+}
+
 func writeRingMismatch(w http.ResponseWriter, have, got uint64) {
 	writeJSON(w, http.StatusConflict, internalapi.Error{Code: internalapi.RINGVERSIONMISMATCH, Retryable: true, RingVersion: &have,
 		Message: "ringVersion " + strconv.FormatUint(got, 10) + " does not match the coordinator's " + strconv.FormatUint(have, 10)})
-}
-
-// hopByHop headers are never copied between a caller and a storage node.
-var hopByHop = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection",
-	"Te", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length"}
-
-func forwardHeader(h http.Header) http.Header {
-	out := h.Clone()
-	for _, k := range hopByHop {
-		out.Del(k)
-	}
-	return out
 }

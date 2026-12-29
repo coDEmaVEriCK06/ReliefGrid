@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/ring"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/routing"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/store"
 )
 
@@ -88,7 +90,7 @@ func (c *Coordinator) tallyStored(w http.ResponseWriter, r *http.Request, t *tal
 	whys := make([]string, c.ring.Shards())
 	var wg sync.WaitGroup
 	for s := range keys {
-		wg.Go(func() { keys[s], whys[s] = c.scanAll(r, s) })
+		wg.Go(func() { keys[s], whys[s] = c.scanAll(r.Context(), s) })
 	}
 	wg.Wait()
 	var failed []string
@@ -110,9 +112,9 @@ func (c *Coordinator) tallyStored(w http.ResponseWriter, r *http.Request, t *tal
 }
 
 // scanAll returns every key of every kind stored on shard, or why the scan
-// stopped short. scanShard checks each page is in key order past after, so
+// stopped short. routing.ScanShard checks each page is in key order past after, so
 // every page makes progress.
-func (c *Coordinator) scanAll(r *http.Request, shard int) (keys []string, why string) {
+func (c *Coordinator) scanAll(ctx context.Context, shard int) (keys []string, why string) {
 	for _, kind := range []store.Kind{store.KindRequest, store.KindResource, store.KindKV} {
 		after := ""
 		for {
@@ -121,19 +123,16 @@ func (c *Coordinator) scanAll(r *http.Request, shard int) (keys []string, why st
 			if after != "" {
 				q.Set("after", after)
 			}
-			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "/internal/scan?"+q.Encode(), nil)
-			if err != nil {
-				return nil, err.Error()
+			req := routing.Request{Method: http.MethodGet, Path: "/internal/scan", RawQuery: q.Encode()}
+			a := c.router.ScanShard(ctx, req, shard, store.MaxScanLimit, after)
+			if a.Resp == nil {
+				return nil, fmt.Sprintf("%s keys after %q: %s", kind, after, a.Why)
 			}
-			a := c.scanShard(req, shard, store.MaxScanLimit, after)
-			if a.resp == nil {
-				return nil, fmt.Sprintf("%s keys after %q: %s", kind, after, a.why)
-			}
-			for _, rec := range a.resp.Records {
+			for _, rec := range a.Resp.Records {
 				keys = append(keys, rec.Key)
 			}
-			recs := a.resp.Records
-			if !a.resp.Positions[0].HasMore && len(recs) < store.MaxScanLimit {
+			recs := a.Resp.Records
+			if !a.Resp.Positions[0].HasMore && len(recs) < store.MaxScanLimit {
 				break
 			}
 			after = recs[len(recs)-1].Key

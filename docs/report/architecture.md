@@ -126,7 +126,7 @@ heartbeats and leader discovery. The ring chooses the first token at or above a
 key's hash and wraps at the end. Editing the ring alone does not migrate records;
 the simulation endpoint is diagnostic. The single coordinator is stateless with
 respect to domain data; nodes register again after restart
-([coordinator](../../internal/coordinator/coordinator.go#L82)). Heartbeats support
+([coordinator](../../internal/coordinator/coordinator.go#L87)). Heartbeats support
 routing and diagnostics, not authority to override a Raft majority.
 
 | Private boundary | Contract anchors |
@@ -142,13 +142,13 @@ routing and diagnostics, not authority to override a Raft majority.
 The coordinator forwards operationId, expected version and ringVersion unchanged.
 Replies are verified against shard and server identity; ring mismatch is rejected
 before forwarding ([contract](../../contracts/internal.yaml#L7),
-[routing](../../internal/coordinator/route.go#L109)). A lost or unverified mutation
+[routing](../../internal/coordinator/route.go#L87)). A lost or unverified mutation
 reply can remain OUTCOME_UNKNOWN; retries must not manufacture a new logical
 operation. [Outcome mappings](../../contracts/README.md) distinguish committed
 results from unknown outcomes.
 
 Scans fan out to shards and return positions, partial status and failed-shard
-information ([coordinator scan](../../internal/coordinator/scan.go#L38)). A failed
+information ([coordinator scan](../../internal/routing/scan.go#L97)). A failed
 or partial read is never proof of an empty candidate set. Pagination is not a
 globally atomic snapshot across three shards.
 
@@ -170,7 +170,7 @@ PS Table 3's five example internal interfaces map directly to the private contra
 For PS §8, nodes send heartbeats every **1 s** by default
 ([sender](../../internal/storagenode/heartbeat.go#L38)); the coordinator marks an
 absent node SUSPECT after **3 s** and DOWN after **5 s**
-([defaults](../../internal/coordinator/coordinator.go#L35)). These are configurable
+([defaults](../../internal/coordinator/coordinator.go#L39)). These are configurable
 heartbeat thresholds, not measured election or end-to-end recovery deadlines.
 Failed-node routing is avoided through the heartbeat/leader view and bounded
 leader discovery/retry; an available Raft majority can elect a new leader and

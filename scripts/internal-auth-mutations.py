@@ -16,7 +16,7 @@ def add(num,label,path,old,new,pkg,test):
   assert old in s,(num,old)
   return s.replace(old,new,1)
  checks.append((str(num),label,path,mutate,pkg,test))
-auth='internal/auth/auth.go';client='internal/coordclient/coordclient.go';route='internal/coordinator/route.go'
+auth='internal/auth/auth.go';client='internal/coordclient/coordclient.go';route='internal/routing/forward.go'
 add(1,'reject receiver overlap',auth,'return a|b == 1','_ = b\n return a == 1','./internal/auth','TestReceiver')
 add(2,'accept empty header',auth,'count != 1 || !validToken(candidate)','count != 1','./internal/auth','TestReceiver')
 add(3,'skip receiver config validation',auth,'c.Validate() != nil || r == nil','r == nil','./internal/auth','TestReceiver')
@@ -29,11 +29,11 @@ add(5,'app prefix before node prefix','internal/coordinator/coordinator.go','''c
         case strings.HasPrefix(r.URL.Path, "/internal/nodes/"):
             nodeHandler.ServeHTTP(w,r)''','./internal/coordinator','TestCoordinatorSeparates')
 # Keep import in use so removal is a behavioral failure, not a compiler error.
-add(6,'bypass storage receiver','internal/storagenode/server.go','handler = internalauth.Receiver(*s.internalAuth, mux)','_ = internalauth.Receiver(*s.internalAuth, mux)','./internal/storagenode','TestDataAuth')
+add(6,'bypass storage receiver','internal/storagenode/server.go','handler = internalauth.ReceiverFor("node", *s.internalAuth, mux)','_ = internalauth.ReceiverFor("node", *s.internalAuth, mux)','./internal/storagenode','TestDataAuth')
 add(7,'erase earlier forwarding uncertainty',route,'''if unknown {
 					return nil, true, "authentication refused after an unresolved attempt; retry the same operationId"
 				}''','','./internal/coordinator','TestAuthRefusalAfterUnknown')
-add(8,'malformed refusal loses uncertainty',route,'''unknown = unknown || mutation
+add(8,'malformed refusal loses uncertainty',route,'''unknown = unknown || r.Mutation
 			return nil, unknown, "unrecognized authentication response"''','''return nil, unknown, "unrecognized authentication response"''','./internal/coordinator','TestMalformedStorageAuth')
 add(9,'forget earlier client uncertainty',client,'err = &Error{Code: internalapi.OUTCOMEUNKNOWN, Message: "earlier attempt unresolved; retry the same operationId: " + err.Error(), Retryable: true, OutcomeUnknown: true}','_ = err','./internal/coordclient','TestAuthRefusalKeepsEarlierUnknown')
 add(10,'never resolve committed operation',client,'delete(c.unknown, identity)','// omit resolution','./internal/coordclient','TestMalformedAuthRefusal')

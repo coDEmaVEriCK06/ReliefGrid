@@ -59,6 +59,7 @@ import (
 	"github.com/ParthMalhotra07/ReliefGrid/internal/auth"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/obs"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/routing"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/store"
 )
 
@@ -107,7 +108,7 @@ func WithInternalAuthFile(path string) Option {
 	return func(c *Client) { c.internalAuthFile = path }
 }
 
-// WithHTTPClient sets the HTTP client (default: a fresh http.Client).
+// WithHTTPClient sets the HTTP client (default: routing.NewPooledClient).
 func WithHTTPClient(c *http.Client) Option { return func(cl *Client) { cl.http = c } }
 
 // WithTracerProvider records client spans with tp instead of the global
@@ -141,7 +142,7 @@ func WithReadConsistency(m store.Consistency) Option { return func(cl *Client) {
 // New connects to the coordinator at baseURL (e.g.
 // http://coordinator.reliefgrid.svc.cluster.local:8080) and loads its ring.
 func New(ctx context.Context, baseURL string, opts ...Option) (*Client, error) {
-	c := &Client{base: strings.TrimRight(baseURL, "/"), http: &http.Client{}, timeout: DefaultTimeout}
+	c := &Client{base: strings.TrimRight(baseURL, "/"), http: routing.NewPooledClient(), timeout: DefaultTimeout}
 	for _, o := range opts {
 		o(c)
 	}

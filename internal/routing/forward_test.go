@@ -271,3 +271,38 @@ func TestForwardUnknownOutcome(t *testing.T) {
 		})
 	}
 }
+
+// A ring refusal (409 RING_VERSION_MISMATCH, which never carries a Result)
+// settles nothing about an earlier attempt that was sent and not answered:
+// the call is still unknown. Alone it is the answer. The bodies are the
+// storage node's own.
+func TestForwardRingRefusalKeepsAnEarlierUnknown(t *testing.T) {
+	two := uint64(2)
+	refuse := answerWith(http.StatusConflict, internalapi.Error{Code: internalapi.RINGVERSIONMISMATCH,
+		Message: "caller ringVersion 1, node has 2", Retryable: true, RingVersion: &two})
+	drop := func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+	for name, tc := range map[string]struct {
+		first   http.HandlerFunc
+		unknown bool
+	}{"after an unanswered write": {drop, true}, "alone": {refuse, false}} {
+		t.Run(name, func(t *testing.T) {
+			first, second := newNode(t, "storage-0-0", 0, tc.first), newNode(t, "storage-0-1", 0, refuse)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, _ := newRouter(t, &fakeTable{members: []routing.Target{first.target, second.target}, noMore: cancel})
+			ans, unknown, why := r.Forward(ctx, 0, write())
+			if unknown != tc.unknown {
+				t.Fatalf("Forward = %+v, unknown %v, %q; want unknown %v", ans, unknown, why, tc.unknown)
+			}
+			if tc.unknown {
+				if ans != nil || len(second.requests()) != 1 {
+					t.Fatalf("Forward = %+v after %d refusals; want no answer, the unknown kept", ans, len(second.requests()))
+				}
+				return
+			}
+			if ans == nil || ans.Status != http.StatusConflict {
+				t.Fatalf("Forward = %+v, %q; want the 409", ans, why)
+			}
+		})
+	}
+}

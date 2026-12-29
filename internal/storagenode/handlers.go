@@ -16,20 +16,27 @@ import (
 
 	"github.com/hashicorp/raft"
 
+	"github.com/ParthMalhotra07/ReliefGrid/internal/fsm"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/raftstore"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/store"
 )
 
 // Mutations decode the body strictly (unknown fields are 400), check
-// ringVersion (409 RING_VERSION_MISMATCH, not proposed) and key ownership
-// (400 INVALID, not proposed), build the store command with the key taken
-// from the path, Apply it under the request timeout and write the result
+// ringVersion (409 RING_VERSION_MISMATCH) and key ownership (400 INVALID),
+// build the store command with the key taken from the path, ApplyAt it with
+// the caller's ringVersion under the request timeout and write the result
 // with writeResult or the failure with writeFailure.
 //
 // Reads parse ?consistency (strong default, linearizable through the node's
-// read fence, stale opt-in), check key ownership (a foreign key is 400,
-// never a 404 "absent") and run through node.Read.
+// read fence, stale opt-in) and ?ringVersion, check key ownership (a foreign
+// key is 400, never a 404 "absent") and run through node.ReadAt.
+//
+// While the shard has no installed ring, the checks here, against the ring
+// file, are the only ones. Once it has one, they only save a proposal or a
+// read that is sure to be refused: this replica may lag, and a ring can be
+// installed right after them, so the rule itself is enforced where the
+// command is applied and in the transaction that reads (internal/fsm).
 
 const (
 	maxBodyBytes  = 1 << 20
@@ -61,12 +68,12 @@ func (s *server) putData(w http.ResponseWriter, r *http.Request) {
 		expected = v
 	}
 	var body internalapi.PutDataBody
-	if !s.decode(w, r, &body) || !s.checkRing(w, body.RingVersion) || !s.ownsKey(w, key) {
+	if !s.decode(w, r, &body) || !s.checkRing(w, body.RingVersion) || !s.ownsKey(w, body.RingVersion, key) {
 		return
 	}
 	m := store.Meta{OperationID: body.OperationId, At: body.At}
 	if inm == "*" {
-		s.apply(w, r, store.CreateEntity{Meta: m, Key: key, Request: body.Request, Resource: body.Resource,
+		s.apply(w, r, body.RingVersion, store.CreateEntity{Meta: m, Key: key, Request: body.Request, Resource: body.Resource,
 			Value: deref(body.Value), Outbox: deref(body.Outbox)}, true)
 		return
 	}
@@ -74,7 +81,7 @@ func (s *server) putData(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, internalapi.INVALID, "If-Match writes a generic value only; domain records change through their routes")
 		return
 	}
-	s.apply(w, r, store.CompareAndSet{Meta: m, Key: key, ExpectedVersion: expected, Value: deref(body.Value)}, true)
+	s.apply(w, r, body.RingVersion, store.CompareAndSet{Meta: m, Key: key, ExpectedVersion: expected, Value: deref(body.Value)}, true)
 }
 
 func (s *server) deleteData(w http.ResponseWriter, r *http.Request) {
@@ -92,19 +99,19 @@ func (s *server) deleteData(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, internalapi.INVALID, "operationId, at and ringVersion query parameters are required")
 		return
 	}
-	if !s.checkRing(w, rv) || !s.ownsKey(w, key) {
+	if !s.checkRing(w, rv) || !s.ownsKey(w, rv, key) {
 		return
 	}
-	s.apply(w, r, store.CompareAndSet{Meta: store.Meta{OperationID: opID, At: at}, Key: key, ExpectedVersion: expected, Delete: true}, true)
+	s.apply(w, r, rv, store.CompareAndSet{Meta: store.Meta{OperationID: opID, At: at}, Key: key, ExpectedVersion: expected, Delete: true}, true)
 }
 
 func (s *server) transitionRequest(w http.ResponseWriter, r *http.Request) {
 	key := store.RequestKey(r.PathValue("id"))
 	var b internalapi.TransitionRequestBody
-	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, key) {
+	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, b.RingVersion, key) {
 		return
 	}
-	s.apply(w, r, store.TransitionRequest{
+	s.apply(w, r, b.RingVersion, store.TransitionRequest{
 		Meta: store.Meta{OperationID: b.OperationId, At: b.At}, Key: key,
 		ExpectedVersion: b.ExpectedVersion, ExpectedStatus: b.ExpectedStatus, ExpectedAttemptID: b.ExpectedAttemptId,
 		To: b.To, Attempt: b.Attempt, Disposition: deref(b.Disposition), NextAttemptAt: deref(b.NextAttemptAt),
@@ -115,20 +122,20 @@ func (s *server) transitionRequest(w http.ResponseWriter, r *http.Request) {
 func (s *server) ageRequest(w http.ResponseWriter, r *http.Request) {
 	key := store.RequestKey(r.PathValue("id"))
 	var b internalapi.AgeRequestBody
-	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, key) {
+	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, b.RingVersion, key) {
 		return
 	}
-	s.apply(w, r, store.AgeRequest{Meta: store.Meta{OperationID: b.OperationId, At: b.At}, Key: key,
+	s.apply(w, r, b.RingVersion, store.AgeRequest{Meta: store.Meta{OperationID: b.OperationId, At: b.At}, Key: key,
 		ExpectedVersion: b.ExpectedVersion, AgingIntervalMS: b.AgingIntervalMS, Outbox: b.Outbox}, false)
 }
 
 func (s *server) retryWorkflow(w http.ResponseWriter, r *http.Request) {
 	key := store.RequestKey(r.PathValue("id"))
 	var b internalapi.RetryWorkflowBody
-	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, key) {
+	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, b.RingVersion, key) {
 		return
 	}
-	s.apply(w, r, store.RetryWorkflow{
+	s.apply(w, r, b.RingVersion, store.RetryWorkflow{
 		Meta: store.Meta{OperationID: b.OperationId, At: b.At}, Key: key, ExpectedVersion: b.ExpectedVersion,
 		NextAttemptAt: b.NextAttemptAt, LastError: deref(b.LastError), Outbox: deref(b.Outbox),
 	}, false)
@@ -137,10 +144,10 @@ func (s *server) retryWorkflow(w http.ResponseWriter, r *http.Request) {
 func (s *server) transitionResource(w http.ResponseWriter, r *http.Request) {
 	key := store.ResourceKey(r.PathValue("id"))
 	var b internalapi.TransitionResourceBody
-	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, key) {
+	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, b.RingVersion, key) {
 		return
 	}
-	s.apply(w, r, store.TransitionResource{
+	s.apply(w, r, b.RingVersion, store.TransitionResource{
 		Meta: store.Meta{OperationID: b.OperationId, At: b.At}, Key: key, ExpectedVersion: b.ExpectedVersion,
 		Status: deref(b.Status), Availability: b.Availability, Outbox: deref(b.Outbox),
 	}, false)
@@ -149,10 +156,10 @@ func (s *server) transitionResource(w http.ResponseWriter, r *http.Request) {
 func (s *server) tryClaim(w http.ResponseWriter, r *http.Request) {
 	key := store.ResourceKey(r.PathValue("id"))
 	var b internalapi.TryClaimBody
-	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, key) {
+	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, b.RingVersion, key) {
 		return
 	}
-	s.apply(w, r, store.TryClaim{
+	s.apply(w, r, b.RingVersion, store.TryClaim{
 		Meta: store.Meta{OperationID: b.OperationId, At: b.At}, ResourceKey: key,
 		RequestID: b.RequestId, Attempt: b.Attempt, Type: b.Type,
 	}, false)
@@ -161,10 +168,10 @@ func (s *server) tryClaim(w http.ResponseWriter, r *http.Request) {
 func (s *server) closeAttempt(w http.ResponseWriter, r *http.Request) {
 	key := store.ResourceKey(r.PathValue("id"))
 	var b internalapi.CloseAttemptBody
-	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, key) {
+	if !s.decode(w, r, &b) || !s.checkRing(w, b.RingVersion) || !s.ownsKey(w, b.RingVersion, key) {
 		return
 	}
-	s.apply(w, r, store.CloseAttempt{
+	s.apply(w, r, b.RingVersion, store.CloseAttempt{
 		Meta: store.Meta{OperationID: b.OperationId, At: b.At}, ResourceKey: key, RequestID: b.RequestId,
 		Attempt: b.Attempt, Disposition: b.Disposition, Reason: b.Reason,
 	}, false)
@@ -182,32 +189,36 @@ func (s *server) markOutboxPublished(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, internalapi.INVALID, fmt.Sprintf("eventIds must hold 1 to 100 events, have %d", len(b.EventIds)))
 		return
 	}
-	s.apply(w, r, store.MarkOutboxPublished{Meta: store.Meta{OperationID: b.OperationId, At: b.At}, Shard: s.shard, EventIDs: b.EventIds}, false)
+	s.apply(w, r, b.RingVersion, store.MarkOutboxPublished{Meta: store.Meta{OperationID: b.OperationId, At: b.At}, Shard: s.shard, EventIDs: b.EventIds}, false)
 }
 
-// apply proposes cmd; genericCAS marks PUT/DELETE /internal/data (ETag, and
+// apply proposes cmd for a caller at ringVersion; genericCAS marks PUT/DELETE /internal/data (ETag, and
 // 412 for VERSION_CONFLICT).
-func (s *server) apply(w http.ResponseWriter, r *http.Request, cmd any, genericCAS bool) {
+func (s *server) apply(w http.ResponseWriter, r *http.Request, ringVersion uint64, cmd any, genericCAS bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 	start := time.Now()
-	res, err := s.node.Apply(ctx, cmd)
+	res, checkedAt, err := s.node.ApplyAt(ctx, ringVersion, cmd)
 	s.metrics.observeCommand(cmd, err, time.Since(start))
 	if err != nil {
 		s.writeFailure(w, err)
 		return
 	}
-	s.writeResult(w, res, genericCAS)
+	s.writeResult(w, res, checkedAt, genericCAS)
 }
 
 func (s *server) getData(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	mode, ok := s.readMode(w, r)
-	if !ok || !s.ownsKey(w, key) {
+	if !ok {
+		return
+	}
+	rv, ok := s.readRing(w, r)
+	if !ok || !s.ownsKey(w, rv, key) {
 		return
 	}
 	var rec store.Record
-	info, ok := s.read(r.Context(), w, mode, func(ctx context.Context, rd raftstore.Reader) (err error) {
+	info, checkedAt, ok := s.read(r.Context(), w, mode, fsm.ReadCheck{RingVersion: rv, Key: key}, func(ctx context.Context, rd raftstore.DataReader) (err error) {
 		rec, err = rd.ReadRecord(ctx, key)
 		return err
 	})
@@ -215,22 +226,26 @@ func (s *server) getData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("ETag", internalapi.FormatETag(rec.Version))
-	writeJSON(w, http.StatusOK, internalapi.RecordResponse{Record: rec, RingVersion: s.ring.Version(), Read: info})
+	writeJSON(w, http.StatusOK, internalapi.RecordResponse{Record: rec, RingVersion: s.inForce(checkedAt), Read: info})
 }
 
 func (s *server) getClosure(w http.ResponseWriter, r *http.Request) {
 	key, attemptID := store.ResourceKey(r.PathValue("id")), r.PathValue("attemptId")
 	mode, ok := s.readMode(w, r)
-	if !ok || !s.ownsKey(w, key) {
+	if !ok {
+		return
+	}
+	rv, ok := s.readRing(w, r)
+	if !ok || !s.ownsKey(w, rv, key) {
 		return
 	}
 	var c store.Closure
-	info, ok := s.read(r.Context(), w, mode, func(ctx context.Context, rd raftstore.Reader) (err error) {
+	info, checkedAt, ok := s.read(r.Context(), w, mode, fsm.ReadCheck{RingVersion: rv, Key: key}, func(ctx context.Context, rd raftstore.DataReader) (err error) {
 		c, err = rd.ReadClosure(ctx, key, attemptID)
 		return err
 	})
 	if ok {
-		writeJSON(w, http.StatusOK, internalapi.ClosureResponse{Closure: c, RingVersion: s.ring.Version(), Read: info})
+		writeJSON(w, http.StatusOK, internalapi.ClosureResponse{Closure: c, RingVersion: s.inForce(checkedAt), Read: info})
 	}
 }
 
@@ -244,17 +259,18 @@ func (s *server) getOperation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, internalapi.INVALID, "the key query parameter (owning entity key) is required")
 		return
 	}
-	if !s.ownsKey(w, key) {
+	rv, ok := s.readRing(w, r)
+	if !ok || !s.ownsKey(w, rv, key) {
 		return
 	}
 	var res store.Result
-	info, ok := s.read(r.Context(), w, mode, func(ctx context.Context, rd raftstore.Reader) (err error) {
+	info, checkedAt, ok := s.read(r.Context(), w, mode, fsm.ReadCheck{RingVersion: rv, Key: key}, func(ctx context.Context, rd raftstore.DataReader) (err error) {
 		res, err = rd.Operation(ctx, opID)
 		return err
 	})
 	if ok {
 		res.Shard = s.shard
-		writeJSON(w, http.StatusOK, internalapi.OperationResponse{Result: res, RingVersion: s.ring.Version(), Read: info})
+		writeJSON(w, http.StatusOK, internalapi.OperationResponse{Result: res, RingVersion: s.inForce(checkedAt), Read: info})
 	}
 }
 
@@ -279,8 +295,13 @@ func (s *server) pendingOutbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	rv, ok := s.readRing(w, r)
+	if !ok {
+		return
+	}
+	check := fsm.ReadCheck{RingVersion: rv} // of both reads
 	var events []store.OutboxEvent
-	page := func(ctx context.Context, rd raftstore.Reader) (err error) {
+	page := func(ctx context.Context, rd raftstore.DataReader) (err error) {
 		events, err = rd.PendingOutbox(ctx, limit)
 		return err
 	}
@@ -290,7 +311,7 @@ func (s *server) pendingOutbox(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 	start := time.Now()
-	info, ok := s.read(ctx, w, mode, page)
+	info, checkedAt, ok := s.read(ctx, w, mode, check, page)
 	if !ok {
 		return
 	}
@@ -303,12 +324,12 @@ func (s *server) pendingOutbox(w http.ResponseWriter, r *http.Request) {
 			wctx, wcancel := context.WithDeadline(ctx, until)
 			s.node.WaitApplyAfter(wctx, info.AppliedIndex)
 			wcancel()
-			if info, ok = s.read(ctx, w, mode, page); !ok {
+			if info, checkedAt, ok = s.read(ctx, w, mode, check, page); !ok {
 				return
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, internalapi.OutboxPage{Shard: s.shard, Events: nonNil(events), RingVersion: s.ring.Version(), Read: info})
+	writeJSON(w, http.StatusOK, internalapi.OutboxPage{Shard: s.shard, Events: nonNil(events), RingVersion: s.inForce(checkedAt), Read: info})
 }
 
 // scan reads this shard only, keys after the after parameter; the
@@ -339,25 +360,19 @@ func (s *server) scan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	after := q.Get("after")
-	if v := q.Get("ringVersion"); v != "" {
-		rv, err := strconv.ParseUint(v, 10, 64)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, internalapi.INVALID, "ringVersion must be an unsigned integer")
-			return
-		}
-		if !s.checkRing(w, rv) {
-			return
-		}
+	rv, ok := s.readRing(w, r)
+	if !ok {
+		return
 	}
 	var recs []store.Record
-	info, ok := s.read(r.Context(), w, mode, func(ctx context.Context, rd raftstore.Reader) (err error) {
+	info, checkedAt, ok := s.read(r.Context(), w, mode, fsm.ReadCheck{RingVersion: rv}, func(ctx context.Context, rd raftstore.DataReader) (err error) {
 		recs, err = rd.Scan(ctx, sq, after)
 		return err
 	})
 	if ok {
 		writeJSON(w, http.StatusOK, internalapi.ScanResponse{
 			Records: nonNil(recs), Positions: []store.ShardPosition{{Shard: s.shard, AppliedIndex: info.AppliedIndex, HasMore: len(recs) == sq.Limit}},
-			RingVersion: s.ring.Version(), Consistency: internalapi.ScanResponseConsistency(info.Consistency),
+			RingVersion: s.inForce(checkedAt), Consistency: internalapi.ScanResponseConsistency(info.Consistency),
 		})
 	}
 }
@@ -376,34 +391,35 @@ func waitUntil(ctx context.Context, firstRead, wait time.Duration) (until time.T
 	return until, until.After(now)
 }
 
-// read runs fn through the node under ctx and the storage timeout and
-// writes any failure; ok reports whether the caller should write the
-// response.
+// read runs fn through the node under ctx and the storage timeout, checked
+// against the installed ring as check says, and writes any failure; ok
+// reports whether the caller should write the response. checkedAt is the
+// installed ring's version, 0 if there is none.
 //
 // A stale read is served from this replica's own FSM, so it is refused
 // (503, retryable) until the FSM covers the leader's commit index: a
 // replica catching up would answer with old versions or a false "absent".
-func (s *server) read(ctx context.Context, w http.ResponseWriter, mode raftstore.ReadMode, fn func(context.Context, raftstore.Reader) error) (internalapi.ReadInfo, bool) {
+func (s *server) read(ctx context.Context, w http.ResponseWriter, mode raftstore.ReadMode, check fsm.ReadCheck, fn func(context.Context, raftstore.DataReader) error) (info internalapi.ReadInfo, checkedAt uint64, ok bool) {
 	if mode == raftstore.ReadStale {
 		if st := s.node.Status(); !st.CaughtUp {
 			w.Header().Set("Retry-After", retryAfterSeconds)
 			writeJSON(w, http.StatusServiceUnavailable, internalapi.Error{Code: internalapi.STORAGEUNAVAILABLE, Message: s.podName + " is " + notCaughtUp(st), Retryable: true})
-			return internalapi.ReadInfo{}, false
+			return internalapi.ReadInfo{}, 0, false
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	start := time.Now()
-	info, err := s.node.Read(ctx, mode, fn)
+	served, err := s.node.ReadAt(ctx, mode, check, fn)
 	s.metrics.observeRead(mode, time.Since(start))
 	if err != nil {
 		s.writeReadFailure(w, err)
-		return internalapi.ReadInfo{}, false
+		return internalapi.ReadInfo{}, 0, false
 	}
 	return internalapi.ReadInfo{
-		Consistency: internalapi.ReadInfoConsistency(info.Consistency), ServedBy: info.ServedBy,
-		AppliedIndex: info.AppliedIndex, StalePossible: info.StalePossible,
-	}, true
+		Consistency: internalapi.ReadInfoConsistency(served.Consistency), ServedBy: served.ServedBy,
+		AppliedIndex: served.AppliedIndex, StalePossible: served.StalePossible,
+	}, served.RingVersion, true
 }
 
 // readMode parses ?consistency. linearizable goes to the read fence (S4.1);
@@ -440,21 +456,66 @@ func (s *server) decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-// checkRing refuses a caller whose ringVersion differs; nothing is proposed.
+// checkRing refuses a caller by its ringVersion before anything is proposed
+// or read. With no installed ring it must be the ring file's. With one, only
+// a version below acceptFrom is refused here: acceptFrom never goes down, so
+// that holds however far this replica lags. Any other version is left to the
+// leader's FSM, which may know a newer ring.
 func (s *server) checkRing(w http.ResponseWriter, v uint64) bool {
+	if r := s.node.Ring(); r != nil {
+		if v < r.AcceptFrom {
+			writeRingMismatch(w, v, r.Version)
+			return false
+		}
+		return true
+	}
 	if have := s.ring.Version(); v != have {
-		writeJSON(w, http.StatusConflict, internalapi.Error{
-			Code: internalapi.RINGVERSIONMISMATCH, Message: fmt.Sprintf("caller ringVersion %d, node has %d", v, have),
-			Retryable: true, RingVersion: &have,
-		})
+		writeRingMismatch(w, v, have)
 		return false
 	}
 	return true
 }
 
+// readRing parses a read's optional ringVersion and checks it if sent; 0
+// means none was. Once a ring is installed it is required.
+func (s *server) readRing(w http.ResponseWriter, r *http.Request) (uint64, bool) {
+	raw := r.URL.Query().Get("ringVersion")
+	if raw == "" {
+		if s.node.Ring() != nil {
+			writeRingRequired(w)
+			return 0, false
+		}
+		return 0, true
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, internalapi.INVALID, "ringVersion must be an unsigned integer")
+		return 0, false
+	}
+	return v, s.checkRing(w, v)
+}
+
+// inForce is the ringVersion of an answer checked against the installed ring
+// checkedAt: that version, or the ring file's if none is installed (0).
+func (s *server) inForce(checkedAt uint64) uint64 {
+	if checkedAt != 0 {
+		return checkedAt
+	}
+	return s.ring.Version()
+}
+
 // ownsKey refuses a key another shard owns: a mutation is never proposed
-// and a read never reports such a key as absent.
-func (s *server) ownsKey(w http.ResponseWriter, key string) bool {
+// and a read never reports such a key as absent. Under an installed ring it
+// judges only a caller at exactly that ring's version; for any other, this
+// replica cannot tell which ring decides, and the FSM does.
+func (s *server) ownsKey(w http.ResponseWriter, v uint64, key string) bool {
+	if r := s.node.Ring(); r != nil {
+		if v == r.Version && !r.Owns(key) {
+			s.writeNotOwner(w, key, r.Version)
+			return false
+		}
+		return true
+	}
 	owner, err := s.ring.Owner(key)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, internalapi.INVALID, err.Error())
@@ -479,15 +540,15 @@ func (s *server) ownsShard(w http.ResponseWriter, raw string) bool {
 
 func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	st := s.node.Status()
-	writeJSON(w, http.StatusOK, statusResponse{
+	writeJSON(w, http.StatusOK, statusBody{Features: features, Ring: st.Ring, statusResponse: statusResponse{
 		Seams:   seamsBuild,
 		PodName: st.PodName, Incarnation: st.Incarnation, GroupID: st.GroupID, Shard: st.Shard,
 		ServerID: string(st.ServerID), Address: string(st.Address), State: st.State, Term: st.Term,
 		LeaderID: string(st.LeaderID), LeaderAddr: string(st.LeaderAddr), CommitIndex: st.CommitIndex,
 		LastLogIndex: st.LastLogIndex, RaftAppliedIndex: st.RaftAppliedIndex, AppliedIndex: st.AppliedIndex,
-		RestoredIndex: st.RestoredIndex, HasState: st.HasState, CaughtUp: st.CaughtUp, RingVersion: s.ring.Version(),
+		RestoredIndex: st.RestoredIndex, HasState: st.HasState, CaughtUp: st.CaughtUp, RingVersion: s.ringOf(st.Ring),
 		LeaderCommitIndex: st.LeaderCommitIndex, Configuration: toConfigurationJSON(st.Configuration), Admitted: true,
-	})
+	}})
 }
 
 // bootstrap is operator-only (v3.1 §11): bearer OPERATOR_TOKEN, and disabled

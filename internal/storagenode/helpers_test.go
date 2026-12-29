@@ -65,6 +65,7 @@ func keyOn(t *testing.T, rg *ring.Ring, shard int, prefix, base string) (key, id
 type fakeNode struct {
 	mu       sync.Mutex
 	applied  []any
+	callers  []uint64 // ApplyAt's ringVersions
 	applyRes store.Result
 	applyErr error
 	modes    []raftstore.ReadMode
@@ -133,7 +134,45 @@ func (n *fakeNode) Apply(ctx context.Context, cmd any) (store.Result, error) {
 	return n.applyRes, n.applyErr
 }
 
+// ApplyAt reports the backing FSM's ring as the one the command was checked
+// against; applyErr stands in for its refusals.
+func (n *fakeNode) ApplyAt(ctx context.Context, ringVersion uint64, cmd any) (store.Result, uint64, error) {
+	n.mu.Lock()
+	n.callers = append(n.callers, ringVersion)
+	n.mu.Unlock()
+	res, err := n.Apply(ctx, cmd)
+	if r := n.f.Ring(); r != nil && err == nil {
+		return res, r.Version, nil
+	}
+	return res, 0, err
+}
+
+func (n *fakeNode) Ring() *fsm.InstalledRing { return n.f.Ring() }
+
 func (n *fakeNode) Read(ctx context.Context, mode raftstore.ReadMode, fn func(context.Context, raftstore.Reader) error) (raftstore.ReadInfo, error) {
+	info, err := n.fence(ctx, mode)
+	if err != nil {
+		return raftstore.ReadInfo{}, err
+	}
+	n.setReading(true)
+	defer n.setReading(false)
+	return info, fn(ctx, n.f)
+}
+
+// ReadAt checks and reads through the backing FSM's own ReadTx, after inRead.
+func (n *fakeNode) ReadAt(ctx context.Context, mode raftstore.ReadMode, check fsm.ReadCheck, fn func(context.Context, raftstore.DataReader) error) (raftstore.ReadInfo, error) {
+	info, err := n.fence(ctx, mode)
+	if err != nil {
+		return raftstore.ReadInfo{}, err
+	}
+	n.setReading(true)
+	defer n.setReading(false)
+	info.RingVersion, err = n.f.ReadTx(ctx, check, func(ctx context.Context, v fsm.View) error { return fn(ctx, v) })
+	return info, err
+}
+
+// fence is a read up to where fn starts.
+func (n *fakeNode) fence(ctx context.Context, mode raftstore.ReadMode) (raftstore.ReadInfo, error) {
 	n.mu.Lock()
 	n.modes = append(n.modes, mode)
 	readErr, delay := n.readErr, n.readDelay
@@ -158,9 +197,7 @@ func (n *fakeNode) Read(ctx context.Context, mode raftstore.ReadMode, fn func(co
 	if n.inRead != nil {
 		n.inRead()
 	}
-	n.setReading(true)
-	defer n.setReading(false)
-	return info, fn(ctx, n.f)
+	return info, nil
 }
 
 func (n *fakeNode) setReading(v bool) {

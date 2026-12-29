@@ -13,11 +13,17 @@ possible execution.
 | `operation_results` | `operation_id` | includes `payload_hash` and `applied_index` |
 | `attempt_closures` | `resource_key, attempt_id` | |
 | `outbox` | `seq` | includes `published` |
-| `meta` | — | not hashed: `schemaVersion` and `appliedIndex` are reported beside the root |
+| `meta` | — | not hashed: `schemaVersion`, `appliedIndex` and, once one is installed, the shard's `ring` are reported beside the root |
 
 - **Explicit columns:** the columns are listed in `internal/fsm/merkle_read.go`.
   A test compares them with `PRAGMA table_info`, so a column added later fails
   the build until the audit covers it. An unexpected `meta` key is an error.
+- **Installed ring:** the `ring` row is replicated state, so the audit compares
+  it too, at the same applied index as the roots. A difference is `divergent`
+  even if every row is equal, and `notes` gives each pod's ring. A replica that
+  has not applied the latest `InstallRing` yet is only behind: the audit waits
+  for it like for any other command. Until a ring is installed, the replicas'
+  ring files must name the same version, or the answer is `incomplete`.
 - **Encoding:** each value is a type tag (NULL, integer, text or blob), then a
   fixed 8 bytes for an integer or a length plus the bytes for text and blobs.
   Every value is self-delimiting, so different rows never encode to the same
@@ -73,8 +79,8 @@ possible execution.
 | Exit | Verdict | Meaning |
 |---|---|---|
 | 0 | `equal` | every root is equal at `appliedIndex` |
-| 1 | `divergent` | `tables` lists the differing buckets; `rows` gives each differing key, its kind (`content`, `missing`, `extra`, or `conflict` when no majority agrees) and the pods that disagree |
-| 2 | `incomplete` | a replica failed, the replicas are not one shard on one ring and schema, or an answer is not a valid observation of the replica asked (below): no verdict |
+| 1 | `divergent` | `tables` lists the differing buckets; `rows` gives each differing key, its kind (`content`, `missing`, `extra`, or `conflict` when no majority agrees) and the pods that disagree; `notes` names a differing installed ring |
+| 2 | `incomplete` | a replica failed, the replicas are not one shard on one ring file and schema, or an answer is not a valid observation of the replica asked (below): no verdict |
 | 3 | `not-quiescent` | the replicas did not hold one index: no verdict; quiesce and rerun |
 
 Before comparing, the audit checks each answer is one replica's observation,
@@ -83,8 +89,8 @@ and stops with `incomplete` if one is not:
 - **Identity.** Each `--addr` must be given once, and each `/mgmt/status` must
   name a pod no other address names. One pod reached through two addresses
   is one replica and is never counted twice. Each digest and bucket answer
-  must name the same pod as that address's status, at the ring version and
-  index compared, and a bucket answer must be the table and bucket asked for.
+  must name the same pod as that address's status, at the ring version in
+  force and index compared, and a bucket answer must be the table and bucket asked for.
 - **A whole digest.** The digest must cover exactly `records`,
   `operation_results`, `attempt_closures` and `outbox`, in that order, with a
   schema version. Its roots must also rebuild from its parts: each table root

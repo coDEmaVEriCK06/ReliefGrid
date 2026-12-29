@@ -23,11 +23,11 @@ type ctxNode struct {
 	spans []trace.SpanContext
 }
 
-func (n *ctxNode) Apply(ctx context.Context, cmd any) (store.Result, error) {
+func (n *ctxNode) ApplyAt(ctx context.Context, ringVersion uint64, cmd any) (store.Result, uint64, error) {
 	n.mu.Lock()
 	n.spans = append(n.spans, trace.SpanContextFromContext(ctx))
 	n.mu.Unlock()
-	return n.fakeNode.Apply(ctx, cmd)
+	return n.fakeNode.ApplyAt(ctx, ringVersion, cmd)
 }
 
 func tracedServer(t *testing.T) (*server, *ctxNode, *tracetest.SpanRecorder) {

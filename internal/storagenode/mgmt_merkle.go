@@ -32,6 +32,15 @@ type merkleBucketResponse struct {
 	fsm.MerkleBucketReport
 }
 
+// ringOf is the ringVersion in force in a digest's snapshot: its installed
+// ring's, or the ring file's if it has none.
+func (s *server) ringOf(installed *fsm.RingState) uint64 {
+	if installed != nil {
+		return installed.Version
+	}
+	return s.ring.Version()
+}
+
 // indexMismatchResponse is the 409 when the replica is not at the index
 // asked for: its own index, so the caller can choose a new target.
 type indexMismatchResponse struct {
@@ -97,10 +106,10 @@ func (s *server) merkle(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeMgmtError(w, http.StatusInternalServerError, "merkle: "+err.Error())
 	case bucket < 0:
-		full.PodName, full.RingVersion = s.podName, s.ring.Version()
+		full.PodName, full.RingVersion = s.podName, s.ringOf(full.Summary.Ring)
 		writeJSON(w, http.StatusOK, full)
 	default:
-		one.PodName, one.RingVersion = s.podName, s.ring.Version()
+		one.PodName, one.RingVersion = s.podName, s.ringOf(one.Ring)
 		writeJSON(w, http.StatusOK, one)
 	}
 }

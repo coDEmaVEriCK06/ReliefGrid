@@ -73,12 +73,12 @@ func (g *Gated) why() string {
 }
 
 func (g *Gated) status(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, statusResponse{
+	writeJSON(w, http.StatusOK, statusBody{Features: features, statusResponse: statusResponse{
 		Seams:   seamsBuild,
 		PodName: g.id.PodName, Incarnation: g.id.Incarnation, GroupID: g.id.GroupID, Shard: g.id.Shard,
 		ServerID: string(g.id.ServerID()), Address: g.cfg.Address, State: StateUnadmitted, HasState: g.hasState,
 		RingVersion: g.cfg.RingVersion, Admitted: false, AdmissionReason: g.why(),
-	})
+	}})
 }
 
 // RunHeartbeats registers the waiting disk with the coordinator and reports

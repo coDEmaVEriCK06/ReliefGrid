@@ -40,7 +40,7 @@ type Verdict string
 
 const (
 	Equal        Verdict = "equal"         // every replica has the same root at the index
-	Divergent    Verdict = "divergent"     // they differ; Rows names where
+	Divergent    Verdict = "divergent"     // they differ; Rows names where, Notes if in the installed ring
 	Incomplete   Verdict = "incomplete"    // a replica failed or they are not comparable: no verdict
 	NotQuiescent Verdict = "not-quiescent" // they would not hold one index: no verdict
 )
@@ -75,11 +75,32 @@ type Pod struct {
 	Addr             string      `json:"addr"`
 	AppliedIndex     uint64      `json:"appliedIndex"`
 	RaftAppliedIndex uint64      `json:"raftAppliedIndex"`
-	RingVersion      uint64      `json:"ringVersion"`
+	RingVersion      uint64      `json:"ringVersion"` // in force: Ring's, or the ring file's
+	Ring             *Ring       `json:"ring,omitempty"`
 	SchemaVersion    string      `json:"schemaVersion,omitempty"`
 	Tombstones       int         `json:"tombstones"`
 	Root             merkle.Hash `json:"root"`
 }
+
+// Ring is a replica's installed ring (fsm.RingState): replicated state, so
+// equal on every replica at one applied index.
+type Ring struct {
+	Version        uint64 `json:"version"`
+	AcceptFrom     uint64 `json:"acceptFrom"`
+	Shards         int    `json:"shards"`
+	VNodesPerShard int    `json:"vnodesPerShard"`
+	Checksum       string `json:"checksum"`
+	Shard          int    `json:"shard"`
+}
+
+func (r *Ring) String() string {
+	if r == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%+v", *r)
+}
+
+func sameRing(a, b *Ring) bool { return a == b || a != nil && b != nil && *a == *b }
 
 // Report is the audit's result, printed by storagectl audit.
 type Report struct {
@@ -97,6 +118,7 @@ type status struct {
 	GroupID          string `json:"groupId"`
 	Shard            int    `json:"shard"`
 	RingVersion      uint64 `json:"ringVersion"`
+	Ring             *Ring  `json:"ring"`
 	AppliedIndex     uint64 `json:"appliedIndex"`
 	RaftAppliedIndex uint64 `json:"raftAppliedIndex"`
 }
@@ -108,6 +130,7 @@ type digestResponse struct {
 		SchemaVersion string `json:"schemaVersion"`
 		AppliedIndex  uint64 `json:"appliedIndex"`
 		Tombstones    int    `json:"tombstones"`
+		Ring          *Ring  `json:"ring"`
 	} `json:"summary"`
 	Digest merkle.Digest `json:"digest"`
 }
@@ -245,7 +268,10 @@ func (a *auditor) statuses(ctx context.Context) ([]status, error) {
 	return sts, nil
 }
 
-// comparable checks the replicas are one shard of one group on one ring.
+// comparable checks the replicas are one shard of one group on one ring
+// file. The file no longer matters once a ring is installed; installed rings
+// are compared with the rest of the replicated state, at one applied index
+// (compare), as a replica that is behind may not have the latest yet.
 func (a *auditor) comparable(sts []status) error {
 	for i, s := range sts[1:] {
 		r := sts[0]
@@ -253,7 +279,7 @@ func (a *auditor) comparable(sts []status) error {
 			return fmt.Errorf("audit: %s is %s shard %d, %s is %s shard %d: not one shard's replicas",
 				a.names[i+1], s.GroupID, s.Shard, a.names[0], r.GroupID, r.Shard)
 		}
-		if s.RingVersion != r.RingVersion {
+		if s.Ring == nil && r.Ring == nil && s.RingVersion != r.RingVersion {
 			return fmt.Errorf("audit: %s has ring version %d, %s has %d: not comparable", a.names[i+1], s.RingVersion, a.names[0], r.RingVersion)
 		}
 	}
@@ -344,7 +370,7 @@ func (a *auditor) compare(ctx context.Context, at uint64, sts []status, ds []dig
 	byPod := map[string]merkle.Digest{}
 	for i, d := range ds {
 		rep.Pods = append(rep.Pods, Pod{Pod: a.names[i], Addr: a.cfg.Addrs[i], AppliedIndex: d.Summary.AppliedIndex,
-			RaftAppliedIndex: sts[i].RaftAppliedIndex, RingVersion: d.RingVersion, SchemaVersion: d.Summary.SchemaVersion,
+			RaftAppliedIndex: sts[i].RaftAppliedIndex, RingVersion: d.RingVersion, Ring: d.Summary.Ring, SchemaVersion: d.Summary.SchemaVersion,
 			Tombstones: d.Summary.Tombstones, Root: d.Digest.Root})
 		byPod[a.names[i]] = d.Digest
 	}
@@ -357,8 +383,11 @@ func (a *auditor) compare(ctx context.Context, at uint64, sts []status, ds []dig
 		}
 		return 0
 	})
+	ringsDiffer := false
 	for _, p := range rep.Pods[1:] {
-		if p.SchemaVersion != rep.Pods[0].SchemaVersion || p.RingVersion != rep.Pods[0].RingVersion {
+		sameInstalled := sameRing(p.Ring, rep.Pods[0].Ring)
+		ringsDiffer = ringsDiffer || !sameInstalled
+		if p.SchemaVersion != rep.Pods[0].SchemaVersion || sameInstalled && p.RingVersion != rep.Pods[0].RingVersion {
 			rep.Verdict, rep.Error = Incomplete, fmt.Sprintf("audit: %s has schema %q ring %d, %s has schema %q ring %d: not comparable",
 				p.Pod, p.SchemaVersion, p.RingVersion, rep.Pods[0].Pod, rep.Pods[0].SchemaVersion, rep.Pods[0].RingVersion)
 			return rep
@@ -367,6 +396,13 @@ func (a *auditor) compare(ctx context.Context, at uint64, sts []status, ds []dig
 			rep.Notes = []string{fmt.Sprintf("raft applied indexes differ at command index %d (term no-ops, barriers and configuration entries move them without changing records); the comparison is at the command index", at)}
 		}
 	}
+	if ringsDiffer {
+		note := fmt.Sprintf("installed rings differ at command index %d:", at)
+		for _, p := range rep.Pods {
+			note += fmt.Sprintf(" %s has %s;", p.Pod, p.Ring)
+		}
+		rep.Notes = append(rep.Notes, note)
+	}
 	tables, err := merkle.DiffBuckets(byPod)
 	if err != nil {
 		rep.Verdict, rep.Error = Incomplete, err.Error()
@@ -374,6 +410,9 @@ func (a *auditor) compare(ctx context.Context, at uint64, sts []status, ds []dig
 	}
 	if tables == nil {
 		rep.Verdict = Equal
+		if ringsDiffer {
+			rep.Verdict = Divergent
+		}
 		return rep
 	}
 	rep.Tables = tables

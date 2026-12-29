@@ -177,7 +177,7 @@ func TestPendingOutboxLongPoll(t *testing.T) {
 	if _, err := c.PendingOutbox(ctx, store.OutboxQuery{Shard: 2, Limit: 50, Consistency: store.ConsistencyStrong}); err != nil {
 		t.Fatalf("explicit strong: %v", err)
 	}
-	for i, want := range []string{"consistency=linearizable&limit=50&shard=2&wait=1", "consistency=linearizable&limit=50&shard=2", "consistency=strong&limit=50&shard=2"} {
+	for i, want := range []string{"consistency=linearizable&limit=50&ringVersion=1&shard=2&wait=1", "consistency=linearizable&limit=50&ringVersion=1&shard=2", "consistency=strong&limit=50&ringVersion=1&shard=2"} {
 		if got := f.requests()[i].query; got != want {
 			t.Errorf("outbox %d sent %s, want %s", i, got, want)
 		}

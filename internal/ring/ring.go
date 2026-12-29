@@ -62,6 +62,11 @@ var (
 const checksumPrefix = "sha256:"
 
 // New builds the ring from cfg and verifies cfg.Checksum.
+//
+// New also runs inside the shard state machine: when an InstallRing entry is
+// applied and when a snapshot image is opened (internal/fsm). Its hashing,
+// checksum and validation limits are therefore replicated behaviour. Changing
+// any of them can make replicas disagree or refuse an old snapshot.
 func New(cfg Config) (*Ring, error) {
 	if err := validate(cfg); err != nil {
 		return nil, err

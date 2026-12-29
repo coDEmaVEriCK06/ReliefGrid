@@ -76,6 +76,7 @@ type FSM struct {
 	db      *sql.DB // the one write connection: schema, Apply, VacuumInto
 	rdb     *sql.DB // reads: a query_only pool on a file database, else db
 	applied atomic.Uint64
+	ring    atomic.Pointer[InstalledRing] // copy of the committed ring row; nil if none
 }
 
 // readConns caps the read pool. WAL readers never block the writer or each
@@ -182,8 +183,9 @@ func (f *FSM) init(ctx context.Context) error {
 }
 
 // OpenImage opens a database file written by VacuumInto (a snapshot image),
-// checks its schema version and takes its applied index. It sets WAL and
-// synchronous=OFF like Open.
+// checks its schema version and takes its applied index and installed ring;
+// a ring row InstallRing could not have written refuses the image. It sets
+// WAL and synchronous=OFF like Open.
 func OpenImage(ctx context.Context, path string) (*FSM, error) {
 	// SQLite would create a missing file; an image must already exist.
 	if _, err := os.Stat(path); err != nil {
@@ -224,6 +226,11 @@ func (f *FSM) loadImage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("applied index %q: %w", applied, err)
 	}
+	r, err := readRing(ctx, f.db, nil)
+	if err != nil {
+		return err
+	}
+	f.ring.Store(r)
 	f.applied.Store(n)
 	return nil
 }
@@ -262,8 +269,10 @@ func (f *FSM) reads() *sql.DB { return f.rdb }
 func (f *FSM) AppliedIndex() uint64 { return f.applied.Load() }
 
 // Apply applies one committed log entry at index in a single SQLite
-// transaction. The returned error is an infrastructure failure, after which
-// the replica must stop; every domain outcome is in Result.
+// transaction. Every domain outcome is in Result. A *RingRefusedError means
+// the installed ring refused the command: the entry is applied (the index
+// moved) and changed nothing else, on every replica alike. Any other error
+// is an infrastructure failure, after which the replica must stop.
 func (f *FSM) Apply(index uint64, entry []byte) (store.Result, error) {
 	if applied := f.applied.Load(); index <= applied {
 		return store.Result{}, fmt.Errorf("fsm: entry %d is not after applied index %d", index, applied)
@@ -275,9 +284,10 @@ func (f *FSM) Apply(index uint64, entry []byte) (store.Result, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	t := &txn{ctx: ctx, tx: tx, index: index}
+	t := &txn{ctx: ctx, tx: tx, index: index, ring: f.ring.Load()}
 	res, err := t.apply(entry)
-	if err != nil {
+	var refused *RingRefusedError
+	if err != nil && !errors.As(err, &refused) {
 		return store.Result{}, fmt.Errorf("fsm: apply %d: %w", index, err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE meta SET v = ? WHERE k = 'applied_index'`, strconv.FormatUint(index, 10)); err != nil {
@@ -286,12 +296,46 @@ func (f *FSM) Apply(index uint64, entry []byte) (store.Result, error) {
 	if err := tx.Commit(); err != nil {
 		return store.Result{}, fmt.Errorf("fsm: commit %d: %w", index, err)
 	}
+	if t.installed != nil {
+		f.ring.Store(t.installed)
+	}
 	f.applied.Store(index)
+	if refused != nil {
+		return store.Result{}, refused
+	}
 	return res, nil
 }
 
+// View is the data reads over one source: the read pool (the FSM's own
+// methods, each its own snapshot) or one read transaction (ReadTx).
+type View struct{ q querier }
+
+func (f *FSM) view() View { return View{f.rdb} }
+
+// ReadRecord, ReadClosure, Scan, PendingOutbox and Operation read the latest
+// committed state with no ring check; ReadTx checks.
 func (f *FSM) ReadRecord(ctx context.Context, key string) (store.Record, error) {
-	rec, ok, err := readRecord(ctx, f.rdb, key)
+	return f.view().ReadRecord(ctx, key)
+}
+
+func (f *FSM) ReadClosure(ctx context.Context, resourceKey, attemptID string) (store.Closure, error) {
+	return f.view().ReadClosure(ctx, resourceKey, attemptID)
+}
+
+func (f *FSM) Scan(ctx context.Context, q store.ScanQuery, after string) ([]store.Record, error) {
+	return f.view().Scan(ctx, q, after)
+}
+
+func (f *FSM) PendingOutbox(ctx context.Context, limit int) ([]store.OutboxEvent, error) {
+	return f.view().PendingOutbox(ctx, limit)
+}
+
+func (f *FSM) Operation(ctx context.Context, operationID string) (store.Result, error) {
+	return f.view().Operation(ctx, operationID)
+}
+
+func (v View) ReadRecord(ctx context.Context, key string) (store.Record, error) {
+	rec, ok, err := readRecord(ctx, v.q, key)
 	if err != nil {
 		return store.Record{}, err
 	}
@@ -301,8 +345,8 @@ func (f *FSM) ReadRecord(ctx context.Context, key string) (store.Record, error) 
 	return rec, nil
 }
 
-func (f *FSM) ReadClosure(ctx context.Context, resourceKey, attemptID string) (store.Closure, error) {
-	c, ok, err := readClosure(ctx, f.rdb, resourceKey, attemptID)
+func (v View) ReadClosure(ctx context.Context, resourceKey, attemptID string) (store.Closure, error) {
+	c, ok, err := readClosure(ctx, v.q, resourceKey, attemptID)
 	if err != nil {
 		return store.Closure{}, err
 	}
@@ -316,7 +360,7 @@ func (f *FSM) ReadClosure(ctx context.Context, resourceKey, attemptID string) (s
 // key order; after "" starts at the first key. q.Cursor is ignored: the
 // caller splits it per shard. A limit outside 1..store.MaxScanLimit is an
 // error, never "no limit".
-func (f *FSM) Scan(ctx context.Context, q store.ScanQuery, after string) ([]store.Record, error) {
+func (v View) Scan(ctx context.Context, q store.ScanQuery, after string) ([]store.Record, error) {
 	if q.Limit < 1 || q.Limit > store.MaxScanLimit {
 		return nil, fmt.Errorf("fsm: scan limit %d: must be 1 to %d", q.Limit, store.MaxScanLimit)
 	}
@@ -346,7 +390,7 @@ func (f *FSM) Scan(ctx context.Context, q store.ScanQuery, after string) ([]stor
 	}
 	query := `SELECT body FROM records WHERE ` + strings.Join(where, " AND ") + ` ORDER BY key LIMIT ?`
 	args = append(args, q.Limit)
-	rows, err := f.rdb.QueryContext(ctx, query, args...)
+	rows, err := v.q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("fsm: scan: %w", err)
 	}
@@ -370,13 +414,13 @@ func (f *FSM) Scan(ctx context.Context, q store.ScanQuery, after string) ([]stor
 }
 
 // PendingOutbox returns unpublished events in commit order.
-func (f *FSM) PendingOutbox(ctx context.Context, limit int) ([]store.OutboxEvent, error) {
+func (v View) PendingOutbox(ctx context.Context, limit int) ([]store.OutboxEvent, error) {
 	query, args := `SELECT event FROM outbox WHERE published = 0 ORDER BY seq`, []any{}
 	if limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	rows, err := f.rdb.QueryContext(ctx, query, args...)
+	rows, err := v.q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("fsm: outbox: %w", err)
 	}
@@ -401,8 +445,8 @@ func (f *FSM) PendingOutbox(ctx context.Context, limit int) ([]store.OutboxEvent
 
 // Operation returns the stored result of an operation, marked Replayed: it
 // is history, never proof of current ownership.
-func (f *FSM) Operation(ctx context.Context, operationID string) (store.Result, error) {
-	res, _, ok, err := readOperation(ctx, f.rdb, operationID)
+func (v View) Operation(ctx context.Context, operationID string) (store.Result, error) {
+	res, _, ok, err := readOperation(ctx, v.q, operationID)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -480,6 +524,7 @@ func placeholders(n int) string {
 // querier is satisfied by *sql.DB and *sql.Tx.
 type querier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 func readRecord(ctx context.Context, q querier, key string) (store.Record, bool, error) {

@@ -103,8 +103,10 @@ are free or already held by the `reliefgrid` cluster.
 
 Code and tests cite these by number (for example "CONTRIBUTING.md, Invariants, 5"). Never weaken one.
 
-1. All preconditions (CAS version, claim rules, operationId dedupe) are checked inside the committed
-   FSM apply, in one SQLite transaction.
+1. All preconditions (CAS version, claim rules, operationId dedupe, and once a ring is installed the
+   caller's ring version and this shard's ownership of the key) are checked inside the committed
+   FSM apply, in one SQLite transaction. A read's ring version and key ownership are checked in the
+   transaction that reads. Any check before that is only a shortcut.
 2. FSM apply is deterministic: no wall clock, randomness, map-iteration-order effects or
    floating-point decisions. Proposers supply IDs and integer timestamps.
 3. No resource has two active claims; no request has two live claims; MATCHED/IN_PROGRESS requests

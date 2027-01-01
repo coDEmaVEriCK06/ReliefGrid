@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ParthMalhotra07/ReliefGrid/internal/auth"
+	"github.com/ParthMalhotra07/ReliefGrid/internal/fsm"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalauth"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/obs"
@@ -24,7 +25,9 @@ import (
 // node is the part of *raftstore.Node the handlers use; tests fake it to
 // produce outcomes a real cluster cannot produce on demand.
 type node interface {
-	Apply(ctx context.Context, cmd any) (store.Result, error)
+	ApplyAt(ctx context.Context, ringVersion uint64, cmd any) (res store.Result, checkedAt uint64, err error)
+	ReadAt(ctx context.Context, mode raftstore.ReadMode, check fsm.ReadCheck, fn func(context.Context, raftstore.DataReader) error) (raftstore.ReadInfo, error)
+	Ring() *fsm.InstalledRing
 	Read(ctx context.Context, mode raftstore.ReadMode, fn func(context.Context, raftstore.Reader) error) (raftstore.ReadInfo, error)
 	WaitApplyAfter(ctx context.Context, index uint64)
 	Status() raftstore.Status
@@ -40,9 +43,10 @@ var _ node = (*raftstore.Node)(nil)
 type server struct {
 	internalAuth *auth.ReceiverConfig
 	node         node
-	ring         *ring.Ring
-	shard        int
-	podName      string
+	// ring is the ring file's; it decides only while node has none installed.
+	ring    *ring.Ring
+	shard   int
+	podName string
 	// serverID is this replica's Raft ServerID (podName/incarnation), named
 	// on every data-route answer.
 	serverID string
@@ -71,8 +75,8 @@ type server struct {
 }
 
 // dataRoutes is the storage-node subset of contracts/internal.yaml. Every
-// mutation checks ringVersion and that this shard owns the key before it is
-// proposed; neither failure is ever proposed. Every answer names this
+// mutation is checked for its ringVersion and that this shard owns the key;
+// one that fails either is never applied. Every answer names this
 // replica (internalapi.HeaderServerID, HeaderShard) so the coordinator can
 // tell it from another process on the same address.
 func (s *server) dataRoutes() http.Handler {
@@ -112,7 +116,8 @@ func (s *server) metricsRoutes() http.Handler { return s.metrics.handler() }
 // mgmtRoutes is the management endpoint (not in the contract; operator and
 // kubelet only).
 //
-//	GET  /mgmt/status     raftstore.Status plus ringVersion
+//	GET  /mgmt/status     raftstore.Status plus ringVersion (the version in
+//	                      force), features and the installed ring, if any
 //	POST /mgmt/bootstrap  {"servers":[{"id","address"}]}; operator bearer token
 //	                      (401 UNAUTHORIZED without it, 403 FORBIDDEN if none
 //	                      is configured); 400 if the servers omit this node or
@@ -189,6 +194,19 @@ type statusResponse struct {
 	// Seams is true only in a binary built with the seams tag (S4.6b), so
 	// a test runner can refuse to arm boundaries on anything else.
 	Seams bool `json:"seams,omitempty"`
+}
+
+// features is what this binary can do that an operator must know before
+// relying on it. ring-epoch: it applies InstallRing and the ringVersion of a
+// log entry; every replica of a shard must report it before a ring is
+// installed there.
+var features = []string{"ring-epoch"}
+
+// statusBody is what /mgmt/status answers, gated or not.
+type statusBody struct {
+	statusResponse
+	Features []string       `json:"features"`
+	Ring     *fsm.RingState `json:"ring,omitempty"` // the installed ring at appliedIndex
 }
 
 // transferResponse is the /mgmt/transfer-leader body: this replica after

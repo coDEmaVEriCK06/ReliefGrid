@@ -1094,6 +1094,9 @@ type GetDataParams struct {
 	// linearizable: the §13 read fence (S4.1); falls back to strong until enabled.
 	// stale: local diagnostic read; read.stalePossible=true.
 	Consistency *GetDataParamsConsistency `form:"consistency,omitempty" json:"consistency,omitempty"`
+
+	// RingVersion The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH. Required once the shard has an installed ring (400 INVALID without it)
+	RingVersion *RingVersionOptional `form:"ringVersion,omitempty" json:"ringVersion,omitempty"`
 }
 
 // GetDataParamsConsistency defines parameters for GetData.
@@ -1122,6 +1125,9 @@ type GetOperationParams struct {
 	// linearizable: the §13 read fence (S4.1); falls back to strong until enabled.
 	// stale: local diagnostic read; read.stalePossible=true.
 	Consistency *GetOperationParamsConsistency `form:"consistency,omitempty" json:"consistency,omitempty"`
+
+	// RingVersion The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH. Required once the shard has an installed ring (400 INVALID without it)
+	RingVersion *RingVersionOptional `form:"ringVersion,omitempty" json:"ringVersion,omitempty"`
 }
 
 // GetOperationParamsConsistency defines parameters for GetOperation.
@@ -1139,6 +1145,9 @@ type PendingOutboxParams struct {
 	// linearizable: the §13 read fence (S4.1); falls back to strong until enabled.
 	// stale: local diagnostic read; read.stalePossible=true.
 	Consistency *PendingOutboxParamsConsistency `form:"consistency,omitempty" json:"consistency,omitempty"`
+
+	// RingVersion The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH. Required once the shard has an installed ring (400 INVALID without it)
+	RingVersion *RingVersionOptional `form:"ringVersion,omitempty" json:"ringVersion,omitempty"`
 }
 
 // PendingOutboxParamsConsistency defines parameters for PendingOutbox.
@@ -1155,6 +1164,9 @@ type GetClosureParams struct {
 	// linearizable: the §13 read fence (S4.1); falls back to strong until enabled.
 	// stale: local diagnostic read; read.stalePossible=true.
 	Consistency *GetClosureParamsConsistency `form:"consistency,omitempty" json:"consistency,omitempty"`
+
+	// RingVersion The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH. Required once the shard has an installed ring (400 INVALID without it)
+	RingVersion *RingVersionOptional `form:"ringVersion,omitempty" json:"ringVersion,omitempty"`
 }
 
 // GetClosureParamsConsistency defines parameters for GetClosure.
@@ -1180,7 +1192,7 @@ type ScanParams struct {
 	// After Return keys strictly after this one (storage node only; set by the coordinator)
 	After *string `form:"after,omitempty" json:"after,omitempty"`
 
-	// RingVersion The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH
+	// RingVersion The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH. Required once the shard has an installed ring (400 INVALID without it)
 	RingVersion *RingVersionOptional `form:"ringVersion,omitempty" json:"ringVersion,omitempty"`
 
 	// Consistency strong (default, M5): executed through the log in FSM order.

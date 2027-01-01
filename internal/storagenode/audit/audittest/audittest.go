@@ -39,7 +39,8 @@ type Pod struct {
 	Name             string
 	GroupID          string
 	Shard            int
-	RingVersion      uint64
+	RingVersion      uint64 // the ring file's; Ring's version wins if set
+	Ring             *fsm.RingState
 	SchemaVersion    string
 	AppliedIndex     uint64
 	RaftAppliedIndex uint64
@@ -129,6 +130,21 @@ func (c *Cluster) SetApplied(i uint64) {
 	}
 }
 
+func (p *Pod) inForce() uint64 {
+	if p.Ring != nil {
+		return p.Ring.Version
+	}
+	return p.RingVersion
+}
+
+// withRing adds the installed ring to resp, absent if none.
+func (p *Pod) withRing(resp map[string]any) map[string]any {
+	if p.Ring != nil {
+		resp["ring"] = p.Ring
+	}
+	return resp
+}
+
 func (p *Pod) table(collect int) *merkle.Table {
 	tb := merkle.NewTable("records", 1)
 	if collect >= 0 {
@@ -173,10 +189,10 @@ func (c *Cluster) serve(p *Pod, w http.ResponseWriter, r *http.Request) {
 		if c.OnStatus != nil {
 			c.OnStatus(c, p)
 		}
-		p.reply(w, "status", map[string]any{
-			"podName": p.Name, "groupId": p.GroupID, "shard": p.Shard, "ringVersion": p.RingVersion,
+		p.reply(w, "status", p.withRing(map[string]any{
+			"podName": p.Name, "groupId": p.GroupID, "shard": p.Shard, "ringVersion": p.inForce(),
 			"appliedIndex": p.AppliedIndex, "raftAppliedIndex": p.RaftAppliedIndex, "caughtUp": true,
-		})
+		}))
 	case "/mgmt/merkle":
 		if r.Header.Get("Authorization") != "Bearer "+Token {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "UNAUTHORIZED"})
@@ -210,13 +226,13 @@ func (c *Cluster) serve(p *Pod, w http.ResponseWriter, r *http.Request) {
 			if leaves == nil {
 				leaves = []merkle.Leaf{}
 			}
-			p.reply(w, "bucket", map[string]any{"podName": p.Name, "ringVersion": p.RingVersion, "appliedIndex": p.AppliedIndex,
+			p.reply(w, "bucket", map[string]any{"podName": p.Name, "ringVersion": p.inForce(), "appliedIndex": p.AppliedIndex,
 				"table": "records", "bucket": b, "hash": tb.Digest().Buckets[b], "leaves": leaves})
 			return
 		}
 		p.reply(w, "digest", map[string]any{
-			"podName": p.Name, "ringVersion": p.RingVersion,
-			"summary": map[string]any{"schemaVersion": p.SchemaVersion, "appliedIndex": p.AppliedIndex, "tombstones": 0},
+			"podName": p.Name, "ringVersion": p.inForce(),
+			"summary": p.withRing(map[string]any{"schemaVersion": p.SchemaVersion, "appliedIndex": p.AppliedIndex, "tombstones": 0}),
 			"digest":  p.digest(),
 		})
 	default:

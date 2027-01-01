@@ -29,7 +29,7 @@
 // linearizable (the S4.1 read fence) and refuses only an answer served
 // stale. strong stays available to a caller that names it.
 //
-// Mutations and scans carry the client's ringVersion. Every call has a
+// Every mutation and read carries the client's ringVersion. Every call has a
 // deadline: the caller's, capped at the client's timeout. The cap covers the
 // whole call, a ring refresh and its retry included.
 package coordclient
@@ -441,9 +441,7 @@ func (c *Client) read(ctx context.Context, op, path string, query url.Values, ou
 	defer cancel()
 	for retried := false; ; retried = true {
 		rv := c.ringVersion()
-		if query.Has("ringVersion") {
-			query.Set("ringVersion", strconv.FormatUint(rv, 10))
-		}
+		query.Set("ringVersion", strconv.FormatUint(rv, 10))
 		err := c.readOnce(ctx, path, query, out)
 		var ce *Error
 		if retried || !errors.As(err, &ce) || ce.Code != internalapi.RINGVERSIONMISMATCH {
@@ -677,7 +675,7 @@ func (c *Client) Scan(ctx context.Context, q store.ScanQuery) (store.ScanResult,
 	for s := range c.Shards() {
 		expected[s] = ""
 	}
-	query := url.Values{"kind": {string(q.Kind)}, "limit": {strconv.Itoa(q.Limit)}, "ringVersion": {""}, "consistency": {mode}}
+	query := url.Values{"kind": {string(q.Kind)}, "limit": {strconv.Itoa(q.Limit)}, "consistency": {mode}}
 	if q.Cursor != "" {
 		cur, err := store.DecodeScanCursor(q.Cursor)
 		if err != nil {

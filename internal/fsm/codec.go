@@ -25,11 +25,19 @@ const (
 	OpTryClaim            Op = "TryClaim"
 	OpCloseAttempt        Op = "CloseAttempt"
 	OpMarkOutboxPublished Op = "MarkOutboxPublished"
+
+	// OpInstallRing is the one command that is not a data command.
+	OpInstallRing Op = "InstallRing"
 )
 
+// envelope is a log entry. RingVersion is the caller's ring version, absent
+// (and the entry byte for byte what it was before P2.2) unless the leader had
+// a ring installed. It is never part of the body or of payloadHash: a retry
+// under a newer ring is the same operation.
 type envelope struct {
-	Op   Op              `json:"op"`
-	Body json.RawMessage `json:"body"`
+	Op          Op              `json:"op"`
+	Body        json.RawMessage `json:"body"`
+	RingVersion uint64          `json:"ringVersion,omitempty"`
 }
 
 // command is a decoded log entry.
@@ -38,11 +46,16 @@ type command struct {
 	meta store.Meta
 	body any    // pointer to one of the store command types
 	hash string // payload hash over op and the canonical body
+
+	ringVersion uint64 // the caller's; 0 if the entry has none
 }
 
 // Encode builds the log entry for one command body (a store.CreateEntity,
-// store.CompareAndSet, ... value or pointer).
-func Encode(body any) ([]byte, error) {
+// store.CompareAndSet, ... value or pointer) with no ring version.
+func Encode(body any) ([]byte, error) { return EncodeAt(body, 0) }
+
+// EncodeAt is Encode carrying the caller's ring version; 0 leaves it out.
+func EncodeAt(body any, ringVersion uint64) ([]byte, error) {
 	op, err := OpOf(body)
 	if err != nil {
 		return nil, err
@@ -51,7 +64,7 @@ func Encode(body any) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fsm: encode %s: %w", op, err)
 	}
-	return json.Marshal(envelope{Op: op, Body: b})
+	return json.Marshal(envelope{Op: op, Body: b, RingVersion: ringVersion})
 }
 
 // OpOf names the command body would be encoded as.
@@ -75,6 +88,8 @@ func OpOf(body any) (Op, error) {
 		return OpCloseAttempt, nil
 	case store.MarkOutboxPublished, *store.MarkOutboxPublished:
 		return OpMarkOutboxPublished, nil
+	case InstallRing, *InstallRing:
+		return OpInstallRing, nil
 	}
 	return "", fmt.Errorf("fsm: no command for %T", body)
 }
@@ -90,7 +105,7 @@ func decode(entry []byte) (command, error) {
 		c    command
 		meta *store.Meta
 	)
-	c.op = env.Op
+	c.op, c.ringVersion = env.Op, env.RingVersion
 	switch env.Op {
 	case OpCreateEntity:
 		v := &store.CreateEntity{}
@@ -119,11 +134,16 @@ func decode(entry []byte) (command, error) {
 	case OpMarkOutboxPublished:
 		v := &store.MarkOutboxPublished{}
 		c.body, meta = v, &v.Meta
+	case OpInstallRing:
+		c.body = &InstallRing{}
 	default:
 		return command{}, fmt.Errorf("unknown op %q", env.Op)
 	}
 	if err := strict(env.Body, c.body); err != nil {
 		return command{}, fmt.Errorf("%s body: %w", env.Op, err)
+	}
+	if meta == nil { // InstallRing: no operationId, so nothing to dedupe by
+		return c, nil
 	}
 	c.meta = *meta
 	hash, err := payloadHash(env.Op, c.body)

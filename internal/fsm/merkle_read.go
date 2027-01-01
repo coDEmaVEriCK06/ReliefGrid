@@ -58,6 +58,8 @@ type MerkleSummary struct {
 	SchemaVersion string `json:"schemaVersion"`
 	AppliedIndex  uint64 `json:"appliedIndex"`
 	Tombstones    int    `json:"tombstones"`
+	// Ring is the installed ring; absent if none.
+	Ring *RingState `json:"ring,omitempty"`
 }
 
 // MerkleReport is one replica's digest at one applied index.
@@ -74,6 +76,8 @@ type MerkleBucketReport struct {
 	Bucket       int           `json:"bucket"`
 	Hash         merkle.Hash   `json:"hash"`
 	Leaves       []merkle.Leaf `json:"leaves"`
+	// Ring is the ring installed in the snapshot read; nil if none.
+	Ring *RingState `json:"-"`
 }
 
 // afterMerkleTable, tests only, runs after Merkle reads meta and after it
@@ -144,7 +148,7 @@ func (f *FSM) MerkleBucket(ctx context.Context, at uint64, table string, bucket 
 			leaves = []merkle.Leaf{}
 		}
 		rep = MerkleBucketReport{AppliedIndex: sum.AppliedIndex, Table: table, Bucket: bucket,
-			Hash: tb.Digest().Buckets[bucket], Leaves: leaves}
+			Hash: tb.Digest().Buckets[bucket], Leaves: leaves, Ring: sum.Ring}
 		return nil
 	})
 	return rep, err
@@ -171,9 +175,9 @@ func (f *FSM) merkleRead(ctx context.Context, at uint64, fn func(*sql.Tx, Merkle
 	return fn(tx, sum)
 }
 
-// readMerkleMeta reads meta, which holds exactly schema_version and
-// applied_index; any other key would be state the audit neither hashes nor
-// reports, so it is an error.
+// readMerkleMeta reads meta, which holds exactly schema_version,
+// applied_index and, once a ring is installed, ring; any other key would be
+// state the audit neither hashes nor reports, so it is an error.
 func readMerkleMeta(ctx context.Context, tx *sql.Tx) (MerkleSummary, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT k, v FROM meta ORDER BY k`)
 	if err != nil {
@@ -181,7 +185,7 @@ func readMerkleMeta(ctx context.Context, tx *sql.Tx) (MerkleSummary, error) {
 	}
 	defer func() { _ = rows.Close() }()
 	var sum MerkleSummary
-	seen := 0
+	required := 0
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
@@ -190,20 +194,27 @@ func readMerkleMeta(ctx context.Context, tx *sql.Tx) (MerkleSummary, error) {
 		switch k {
 		case "schema_version":
 			sum.SchemaVersion = v
+			required++
 		case "applied_index":
 			if sum.AppliedIndex, err = strconv.ParseUint(v, 10, 64); err != nil {
 				return MerkleSummary{}, fmt.Errorf("fsm: merkle: applied index %q: %w", v, err)
 			}
+			required++
+		case metaRing:
+			r, err := parseRing(v)
+			if err != nil {
+				return MerkleSummary{}, fmt.Errorf("fsm: merkle: %w", err)
+			}
+			sum.Ring = &r.RingState
 		default:
 			return MerkleSummary{}, fmt.Errorf("fsm: merkle: meta key %q is neither hashed nor summarised", k)
 		}
-		seen++
 	}
 	if err := rows.Err(); err != nil {
 		return MerkleSummary{}, fmt.Errorf("fsm: merkle: meta: %w", err)
 	}
-	if seen != 2 {
-		return MerkleSummary{}, fmt.Errorf("fsm: merkle: meta has %d of its 2 keys", seen)
+	if required != 2 {
+		return MerkleSummary{}, fmt.Errorf("fsm: merkle: meta has %d of its 2 required keys", required)
 	}
 	return sum, nil
 }

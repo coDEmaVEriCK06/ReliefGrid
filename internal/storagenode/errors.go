@@ -3,12 +3,14 @@ package storagenode
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/hashicorp/raft"
 
+	"github.com/ParthMalhotra07/ReliefGrid/internal/fsm"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/internalapi"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/raftstore"
 	"github.com/ParthMalhotra07/ReliefGrid/internal/store"
@@ -23,13 +25,20 @@ import (
 //	VERSION_CONFLICT                412 on PUT/DELETE /internal/data (generic CAS),
 //	                                409 on the domain routes (§40)
 //	EXISTS                          412
-//	ringVersion mismatch            409 RING_VERSION_MISMATCH, ringVersion set, never proposed
+//	ringVersion mismatch            409 RING_VERSION_MISMATCH, ringVersion set, never applied
+//	fsm.RingRefusedError            the same 409, or 400 INVALID for a key this shard does
+//	                                not own at the caller's own version
 //	raftstore.ErrNotLeader          503 NOT_LEADER with leaderHint, or NO_LEADER (Retry-After) if none is known
 //	raftstore.ErrUnavailable        503 NO_LEADER, Retry-After
 //	store.ErrUnknownOutcome         503 OUTCOME_UNKNOWN, outcomeUnknown=true, Retry-After
 //	any other read error            503 STORAGE_UNAVAILABLE, Retry-After (local storage failed)
 //
 // Only OUTCOME_UNKNOWN sets outcomeUnknown; every 503 is retryable.
+//
+// A ring refusal never carries a Result, even when it was decided by a
+// committed entry: it is not the operation's outcome (nothing is stored under
+// its operationId), and internal/routing takes a 4xx with a Result as the
+// committed outcome, which would clear an earlier unknown one.
 
 const retryAfterSeconds = "1"
 
@@ -64,14 +73,15 @@ func outcomeStatus(o store.Outcome, genericCAS bool) (int, internalapi.ErrorCode
 
 // writeResult writes a committed Result: 200 MutationResponse (with the ETag
 // on the generic data routes), or the error body with the Result for a
-// committed rejection.
-func (s *server) writeResult(w http.ResponseWriter, res store.Result, genericCAS bool) {
+// committed rejection. checkedAt is the installed ring it was checked
+// against, 0 if none.
+func (s *server) writeResult(w http.ResponseWriter, res store.Result, checkedAt uint64, genericCAS bool) {
 	status, code := outcomeStatus(res.Outcome, genericCAS)
 	if status == http.StatusOK {
 		if genericCAS {
 			w.Header().Set("ETag", internalapi.FormatETag(res.Version))
 		}
-		writeJSON(w, http.StatusOK, internalapi.MutationResponse{Result: res, RingVersion: s.ring.Version()})
+		writeJSON(w, http.StatusOK, internalapi.MutationResponse{Result: res, RingVersion: s.inForce(checkedAt)})
 		return
 	}
 	msg := res.Reason
@@ -82,9 +92,9 @@ func (s *server) writeResult(w http.ResponseWriter, res store.Result, genericCAS
 }
 
 // writeFailure writes an Apply error that is not a committed outcome. Any
-// error not known to be "never proposed" is an unknown outcome (CONTRIBUTING.md, Invariants, 5).
+// error not known to be "never applied" is an unknown outcome (CONTRIBUTING.md, Invariants, 5).
 func (s *server) writeFailure(w http.ResponseWriter, err error) {
-	if s.writeNotProposed(w, err) {
+	if s.writeNotApplied(w, err) {
 		return
 	}
 	w.Header().Set("Retry-After", retryAfterSeconds)
@@ -95,14 +105,19 @@ func (s *server) writeFailure(w http.ResponseWriter, err error) {
 
 // writeReadFailure writes a Read error. A read changes nothing, so it is
 // never an unknown outcome; a failed read is never an empty result either.
-// An error that is neither not-found nor not-proposed is a local storage
+// An error that is neither not-found nor not-applied is a local storage
 // failure (e.g. SQLite), not a missing leader.
 func (s *server) writeReadFailure(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, internalapi.NOTFOUND, err.Error())
 		return
 	}
-	if s.writeNotProposed(w, err) {
+	var refused *fsm.RingRefusedError
+	if errors.As(err, &refused) && refused.Caller == 0 {
+		writeRingRequired(w) // a ring was installed after readRing let it pass
+		return
+	}
+	if s.writeNotApplied(w, err) {
 		return
 	}
 	slog.Error("read failed", "err", err)
@@ -110,11 +125,23 @@ func (s *server) writeReadFailure(w http.ResponseWriter, err error) {
 	writeJSON(w, http.StatusServiceUnavailable, internalapi.Error{Code: internalapi.STORAGEUNAVAILABLE, Message: "local storage read failed: " + err.Error(), Retryable: true})
 }
 
-// writeNotProposed handles not-leader and unavailable, which mean nothing
-// was proposed, and reports whether it wrote a response.
-func (s *server) writeNotProposed(w http.ResponseWriter, err error) bool {
+// writeNotApplied handles not-leader and unavailable, which mean nothing was
+// proposed, and a refusal by the installed ring, which means nothing was
+// applied, and reports whether it wrote a response.
+func (s *server) writeNotApplied(w http.ResponseWriter, err error) bool {
 	var nle *raftstore.NotLeaderError
+	var refused *fsm.RingRefusedError
 	switch {
+	case errors.As(err, &refused):
+		// A caller with an older, still accepted ring may be sending the key
+		// to its former owner: refreshing finds the new one. At the same
+		// version refreshing cannot help.
+		if refused.NotOwner && refused.Caller == refused.Installed {
+			s.writeNotOwner(w, refused.Key, refused.Installed)
+		} else {
+			writeRingMismatch(w, refused.Caller, refused.Installed)
+		}
+		return true
 	case errors.As(err, &nle) && nle.LeaderID != "":
 		term := s.node.Term()
 		podName, _, _ := strings.Cut(string(nle.LeaderID), "/")
@@ -136,6 +163,26 @@ func (s *server) writeNotProposed(w http.ResponseWriter, err error) bool {
 		return true
 	}
 	return false
+}
+
+// writeRingMismatch refuses a caller's ringVersion; have is the version it
+// should refresh to.
+func writeRingMismatch(w http.ResponseWriter, caller, have uint64) {
+	writeJSON(w, http.StatusConflict, internalapi.Error{
+		Code: internalapi.RINGVERSIONMISMATCH, Message: fmt.Sprintf("caller ringVersion %d, node has %d", caller, have),
+		Retryable: true, RingVersion: &have,
+	})
+}
+
+func writeRingRequired(w http.ResponseWriter) {
+	writeError(w, http.StatusBadRequest, internalapi.INVALID, "the ringVersion query parameter is required: this shard has an installed ring")
+}
+
+// writeNotOwner refuses a key this shard does not own under installed ring
+// version v, the caller's own.
+func (s *server) writeNotOwner(w http.ResponseWriter, key string, v uint64) {
+	writeError(w, http.StatusBadRequest, internalapi.INVALID,
+		fmt.Sprintf("key %q is not owned by shard %d, which this node serves, under ring version %d", key, s.shard, v))
 }
 
 // writeError writes an error body with no Result (bad input, wrong shard).

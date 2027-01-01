@@ -243,6 +243,7 @@ paths:
       x-store-result: record
       parameters:
         - $ref: "#/components/parameters/Consistency"
+        - $ref: "#/components/parameters/RingVersionOptional"
       responses:
         "200":
           description: The committed record
@@ -274,6 +275,7 @@ paths:
                     updatedAt: 1792800005000
         "400": {$ref: "#/components/responses/BadRequest"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/RingVersionMismatch"}
         "503": {$ref: "#/components/responses/Unavailable"}
     delete:
       tags: [data]
@@ -324,7 +326,7 @@ paths:
         A scan is bounded: limit (1 to 1000) caps the records returned per
         shard, so a page never exceeds limit × shards records. A shard that
         returned exactly limit records sets hasMore in its position. When
-        ringVersion is given and differs from the server's, the scan is
+        ringVersion is given and the server does not accept it, the scan is
         refused with 409 RING_VERSION_MISMATCH.
 
         Paging (§14): pass the previous page's nextCursor as cursor, with the
@@ -675,6 +677,7 @@ paths:
       x-store-result: closure
       parameters:
         - $ref: "#/components/parameters/Consistency"
+        - $ref: "#/components/parameters/RingVersionOptional"
       responses:
         "200":
           description: The closure
@@ -694,6 +697,7 @@ paths:
                   closedAt: 1792800030000
         "400": {$ref: "#/components/responses/BadRequest"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/RingVersionMismatch"}
         "503": {$ref: "#/components/responses/Unavailable"}
 
   /internal/outbox:
@@ -717,6 +721,7 @@ paths:
           description: Long-poll seconds when nothing is pending; 0 (default) returns at once
           schema: {type: integer, minimum: 0, maximum: 1, default: 0}
         - $ref: "#/components/parameters/Consistency"
+        - $ref: "#/components/parameters/RingVersionOptional"
       responses:
         "200":
           description: Pending events
@@ -739,6 +744,7 @@ paths:
                     createdAt: 1792800000000
                     published: false
         "400": {$ref: "#/components/responses/BadRequest"}
+        "409": {$ref: "#/components/responses/RingVersionMismatch"}
         "503": {$ref: "#/components/responses/Unavailable"}
 
   /internal/outbox/published:
@@ -794,6 +800,7 @@ paths:
         - {name: operationId, in: path, required: true, schema: {type: string}}
         - {name: key, in: query, required: true, description: Owning entity key, schema: {type: string}}
         - $ref: "#/components/parameters/Consistency"
+        - $ref: "#/components/parameters/RingVersionOptional"
       responses:
         "200":
           description: The stored result
@@ -806,6 +813,7 @@ paths:
                 result: {outcome: SUCCESS, operationId: op-claim-a-1, key: "res:s-77", version: 2, shard: 2, appliedIndex: 915}
         "400": {$ref: "#/components/responses/BadRequest"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/RingVersionMismatch"}
         "503": {$ref: "#/components/responses/Unavailable"}
 
   /admin/ring:
@@ -1063,7 +1071,7 @@ components:
     RingVersionOptional:
       name: ringVersion
       in: query
-      description: The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH
+      description: The caller's ringVersion, if it has one; a mismatch is 409 RING_VERSION_MISMATCH. Required once the shard has an installed ring (400 INVALID without it)
       schema: {type: integer, format: uint64}
 
   headers:
@@ -1126,7 +1134,7 @@ components:
                 outcomeUnknown: false
                 result: {outcome: OPERATION_ID_REUSED, operationId: op-1c44, key: "req:r-1001", version: 0, reason: operationId already used with a different payload, shard: 1, appliedIndex: 4301}
             ringVersionMismatch:
-              summary: Not proposed; refresh the ring and retry
+              summary: Never applied; refresh the ring and retry
               value: &ringVersionMismatchExample
                 code: RING_VERSION_MISMATCH
                 message: caller ringVersion 1, node has 2
@@ -1134,7 +1142,7 @@ components:
                 outcomeUnknown: false
                 ringVersion: 2
     RingVersionMismatch:
-      description: Stale ringVersion; nothing was read or proposed
+      description: Stale ringVersion; nothing was read or applied, and there is no result
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
@@ -1173,7 +1181,7 @@ components:
                 outcomeUnknown: false
                 result: {outcome: OPERATION_ID_REUSED, operationId: op-1c44, key: "req:r-1001", version: 0, reason: operationId already used with a different payload, shard: 1, appliedIndex: 4301}
             ringVersionMismatch:
-              summary: Not proposed; refresh the ring and retry
+              summary: Never applied; refresh the ring and retry
               value: *ringVersionMismatchExample
     PreconditionFailed:
       description: Committed VERSION_CONFLICT (generic CAS) or EXISTS

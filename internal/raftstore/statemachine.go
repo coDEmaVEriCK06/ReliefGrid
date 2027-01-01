@@ -23,13 +23,20 @@ import (
 	"github.com/ParthMalhotra07/ReliefGrid/internal/store"
 )
 
-// Reader is the read surface of one shard's FSM. *fsm.FSM implements it.
-type Reader interface {
+// DataReader is the reads callers make under a ring version. fsm.View, one
+// read transaction, implements it.
+type DataReader interface {
 	ReadRecord(ctx context.Context, key string) (store.Record, error)
 	ReadClosure(ctx context.Context, resourceKey, attemptID string) (store.Closure, error)
 	Scan(ctx context.Context, q store.ScanQuery, after string) ([]store.Record, error)
 	PendingOutbox(ctx context.Context, limit int) ([]store.OutboxEvent, error)
 	Operation(ctx context.Context, operationID string) (store.Result, error)
+}
+
+// Reader is the read surface of one shard's FSM, with no ring check.
+// *fsm.FSM implements it.
+type Reader interface {
+	DataReader
 	Dump(ctx context.Context) (map[string][]string, error)
 	Counts(ctx context.Context) (fsm.Counts, error)
 	Merkle(ctx context.Context, at uint64) (fsm.MerkleReport, error)
@@ -37,7 +44,10 @@ type Reader interface {
 	OutboxStats(ctx context.Context) (fsm.OutboxStats, error)
 }
 
-var _ Reader = (*fsm.FSM)(nil)
+var (
+	_ Reader     = (*fsm.FSM)(nil)
+	_ DataReader = fsm.View{}
+)
 
 const (
 	snapshotFormat = 1
@@ -56,8 +66,10 @@ const (
 // Restore holds it for writing while it swaps in the new database, so no read
 // sees a closed handle or a half-installed image (v3.1 §16).
 //
-// Apply returns a store.Result. An FSM infrastructure error (SQLite I/O)
-// panics: continuing would let this replica diverge, so it fails stop and is
+// Apply returns a store.Result, a ringResult once a ring is installed, or a
+// *fsm.RingRefusedError if that ring refused the command: a committed
+// decision every replica takes alike, so the replica goes on. An FSM
+// infrastructure error (SQLite I/O) panics: continuing would let this replica diverge, so it fails stop and is
 // rebuilt from the snapshot and log on restart.
 //
 // The open database is dir/fsm-<gen>.db; each Restore installs the next
@@ -79,7 +91,8 @@ type stateMachine struct {
 	applied   atomic.Uint64 // copy of f.AppliedIndex() readable without mu
 	restored  atomic.Uint64 // applied index of the last snapshot restored (0: none)
 	appliedMu sync.Mutex
-	appliedCh chan struct{} // closed and replaced whenever the applied index moves
+	appliedCh chan struct{}      // closed and replaced whenever the applied index moves
+	ring      *fsm.InstalledRing // the ring in force at applied; nil if none
 
 	// closing is closed when the node starts to close: the applied index
 	// will not move again, so waitApplied stops waiting.
@@ -141,17 +154,33 @@ func (s *stateMachine) Apply(l *raft.Log) any {
 	}
 	// Only Restore replaces s.f, and it runs on this goroutine.
 	res, err := s.f.Apply(l.Index, l.Data)
-	if err != nil {
+	var refused *fsm.RingRefusedError
+	if err != nil && !errors.As(err, &refused) {
 		panic(fmt.Sprintf("raftstore: FSM apply failed, stopping to avoid divergence: %v", err))
 	}
+	r := s.f.Ring()
+	s.setApplied(l.Index, r)
+	if refused != nil {
+		return refused
+	}
 	res.Shard = s.shard
-	s.setApplied(l.Index)
+	if r != nil {
+		return ringResult{Result: res, ringVersion: r.Version}
+	}
 	return res
 }
 
-func (s *stateMachine) setApplied(index uint64) {
-	s.applied.Store(index)
+// ringResult is a committed outcome and the version of the installed ring
+// the command was checked against.
+type ringResult struct {
+	store.Result
+	ringVersion uint64
+}
+
+func (s *stateMachine) setApplied(index uint64, r *fsm.InstalledRing) {
 	s.appliedMu.Lock()
+	s.applied.Store(index)
+	s.ring = r
 	close(s.appliedCh)
 	s.appliedCh = make(chan struct{})
 	s.appliedMu.Unlock()
@@ -275,7 +304,7 @@ func (s *stateMachine) Restore(rc io.ReadCloser) error {
 	s.f, s.gen = next, gen
 	s.mu.Unlock()
 	s.restored.Store(h.AppliedIndex)
-	s.setApplied(next.AppliedIndex())
+	s.setApplied(next.AppliedIndex(), next.Ring())
 	slog.Info("raftstore: restored snapshot", "group", s.group, "shard", s.shard, "appliedIndex", h.AppliedIndex, "gen", gen)
 
 	// The new database is live; failing Restore now would make Raft treat
@@ -339,6 +368,14 @@ func (s *stateMachine) restoredIndex() uint64 { return s.restored.Load() }
 
 // appliedIndex is the index of the last command SQLite has committed.
 func (s *stateMachine) appliedIndex() uint64 { return s.applied.Load() }
+
+// position is the applied index and the ring in force at it (nil if none),
+// as one pair.
+func (s *stateMachine) position() (uint64, *fsm.InstalledRing) {
+	s.appliedMu.Lock()
+	defer s.appliedMu.Unlock()
+	return s.applied.Load(), s.ring
+}
 
 // appliedChanged is closed the next time the applied index moves.
 func (s *stateMachine) appliedChanged() <-chan struct{} {

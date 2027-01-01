@@ -143,7 +143,7 @@ func TestNoReadModeDefaultsToLinearizable(t *testing.T) {
 			t.Errorf("%s, linearizable answer: %v", name, err)
 		}
 	}
-	want := []string{"consistency=linearizable", "consistency=linearizable", "consistency=linearizable&key=kv%3Aa", "consistency=linearizable&kind=resource&limit=10&ringVersion=1", "consistency=linearizable&limit=10&shard=2"}
+	want := []string{"consistency=linearizable&ringVersion=1", "consistency=linearizable&ringVersion=1", "consistency=linearizable&key=kv%3Aa&ringVersion=1", "consistency=linearizable&kind=resource&limit=10&ringVersion=1", "consistency=linearizable&limit=10&ringVersion=1&shard=2"}
 	for i, r := range f.requests() {
 		if r.query != want[i] {
 			t.Errorf("%s sent %q, want %q", r.path, r.query, want[i])

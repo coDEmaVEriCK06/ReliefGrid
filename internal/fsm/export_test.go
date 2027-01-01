@@ -29,3 +29,16 @@ func SetAfterDumpTable(t interface{ Cleanup(func()) }, fn func(table string)) {
 	afterDumpTable = fn
 	t.Cleanup(func() { afterDumpTable = nil })
 }
+
+// SetBeforeReadTx makes ReadTx call fn before it begins its transaction, and
+// SetAfterReadRing after its first statement has read the ring row, until
+// the test ends.
+func SetBeforeReadTx(t interface{ Cleanup(func()) }, fn func()) {
+	beforeReadTx = fn
+	t.Cleanup(func() { beforeReadTx = nil })
+}
+
+func SetAfterReadRing(t interface{ Cleanup(func()) }, fn func()) {
+	afterReadRing = fn
+	t.Cleanup(func() { afterReadRing = nil })
+}

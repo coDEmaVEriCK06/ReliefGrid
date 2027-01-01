@@ -19,12 +19,28 @@ type txn struct {
 	tx    *sql.Tx
 	index uint64
 	at    int64
+
+	ring      *InstalledRing // in force before this entry; nil if none
+	installed *InstalledRing // set by InstallRing; the FSM keeps it once committed
 }
 
+// apply returns the entry's committed outcome. A *RingRefusedError is not one:
+// the command was refused before its operationId was looked up and nothing
+// was written, so the caller commits only the applied index.
 func (t *txn) apply(entry []byte) (store.Result, error) {
 	cmd, err := decode(entry)
 	if err != nil {
 		return store.Result{Outcome: store.OutcomeInvalid, Reason: "malformed entry: " + err.Error(), AppliedIndex: t.index}, nil
+	}
+	if c, ok := cmd.body.(*InstallRing); ok {
+		res, err := t.installRing(c)
+		res.AppliedIndex = t.index
+		return res, err
+	}
+	// Before the operationId lookup: a caller with a retired ring gets no
+	// replay either, as this shard may no longer be the key's owner.
+	if err := t.checkRing(cmd); err != nil {
+		return store.Result{}, err
 	}
 	id := cmd.meta.OperationID
 	if id == "" {
